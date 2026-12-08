@@ -1,32 +1,43 @@
 import random
-from statistics import mean, stdev
+from statistics import mean
 
 from agents import Car, Gate
-from environment import CarPark, LAYOUT, CAR_TYPES, CAR_WEIGHTS
+from environment import CarPark, LAYOUTS, CAR_TYPES, CAR_WEIGHTS
 
 
 class World:
-    def __init__(self, max_queue, strategy):
-        self.car_park = CarPark(LAYOUT)
+    def __init__(self, max_queue, strategy, layout):
+        self.car_park = CarPark(layout)
         self.gate = Gate(max_queue)
         self.strategy = strategy
         self.parked = 0
         self.total_search = 0
+        self.total_blocked = 0
 
     def record_parked(self, car):
         self.parked += 1
         self.total_search += car.search_steps
 
 
-def run_simulation(strategy_factory, seed, steps=500, arrival_rate=0.3,
-                   max_queue=15, verbose=False):
-    """One run. Returns a dictionary of results."""
+def run_simulation(strategy_factory, seed, layout="baseline", steps=500,
+                   arrival_rate=0.3, max_queue=15, verbose=False,
+                   record_trace=False):
+    """One run. Returns a dictionary of results.
+
+    layout: a name from LAYOUTS (or a list of strings).
+    record_trace: also return a per-step trace under the key "trace".
+    """
+    grid = LAYOUTS[layout] if isinstance(layout, str) else layout
     rng = random.Random(seed)                       # arrivals only
     strategy = strategy_factory(seed + 10_000)      # the strategy's own stream
-    world = World(max_queue, strategy)
+    world = World(max_queue, strategy, grid)
+    n_bays = len(world.car_park.bays)
     cars = []
     next_id = 0
     occupancy_total = 0
+    queue_total = 0
+    max_queue_seen = 0
+    trace = []
 
     for t in range(steps):
         if rng.random() < arrival_rate:
@@ -40,47 +51,40 @@ def run_simulation(strategy_factory, seed, steps=500, arrival_rate=0.3,
         world.gate.step(world)
         for car in cars:
             car.step(world)
+        for car in cars:
+            if car.state == "gone":
+                world.total_blocked += car.blocked_steps
         cars = [c for c in cars if c.state != "gone"]
 
-        occupancy_total += world.car_park.occupancy()
+        occ = world.car_park.occupancy()
+        qlen = len(world.gate.entry_queue)
+        occupancy_total += occ
+        queue_total += qlen
+        max_queue_seen = max(max_queue_seen, qlen)
+        if record_trace:
+            trace.append({"t": t, "occupancy": occ, "queue": qlen,
+                          "turned_away": world.gate.turned_away})
         if verbose and t % 50 == 0:
-            cp = world.car_park
-            print(f"\nt={t}  parked={cp.occupancy()}/{len(cp.bays)}  "
-                  f"queue={len(world.gate.entry_queue)}")
-            print(cp.render())
+            print(f"\nt={t}  parked={occ}/{n_bays}  queue={qlen}")
+            print(world.car_park.render())
 
     g = world.gate
     all_waits = [w for ws in g.waits.values() for w in ws]
-    std_waits = g.waits.get("standard", [])
-    return {
-        "queue_wait": mean(all_waits) if all_waits else 0,
-        "standard_wait": mean(std_waits) if std_waits else 0,
-        "drive_to_bay": world.total_search / world.parked if world.parked else 0,
+    result = {
+        "arrivals": next_id,
+        "admitted": g.admitted,
         "turned_away": g.turned_away,
-        "occupancy": occupancy_total / (steps * len(world.car_park.bays)),
+        "turned_away_pct": 100 * g.turned_away / next_id if next_id else 0,
+        "queue_wait": mean(all_waits) if all_waits else 0,
+        "drive_to_bay": world.total_search / world.parked if world.parked else 0,
+        "blocked_steps": world.total_blocked,
+        "occupancy": occupancy_total / (steps * n_bays),
+        "mean_queue_len": queue_total / steps,
+        "max_queue_len": max_queue_seen,
     }
-
-
-def compare(strategies, seeds, **kwargs):
-    """Runs every strategy on the same seeds and prints a table."""
-    seeds = list(seeds)
-    print(f"{len(seeds)} runs per strategy\n")
-    header = (f"{'strategy':18s}{'queue wait':>16s}{'standard wait':>16s}"
-              f"{'drive to bay':>14s}{'turned away':>13s}{'occupancy':>11s}")
-    print(header)
-    print("-" * len(header))
-
-    for name, factory in strategies.items():
-        runs = [run_simulation(factory, s, **kwargs) for s in seeds]
-
-        def col(key):
-            values = [r[key] for r in runs]
-            return mean(values), (stdev(values) if len(values) > 1 else 0)
-
-        qw, qw_sd = col("queue_wait")
-        sw, sw_sd = col("standard_wait")
-        db, _ = col("drive_to_bay")
-        ta, _ = col("turned_away")
-        oc, _ = col("occupancy")
-        print(f"{name:18s}{qw:9.1f} ±{qw_sd:4.1f}{sw:9.1f} ±{sw_sd:4.1f}"
-              f"{db:14.1f}{ta:13.1f}{oc:10.0%} ")
+    for car_type in CAR_TYPES:
+        waits = g.waits.get(car_type, [])
+        result[f"wait_{car_type}"] = mean(waits) if waits else 0
+    if record_trace:
+        result["trace"] = trace
+    return result

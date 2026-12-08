@@ -1,0 +1,115 @@
+"""Saving results, summarising them, and testing differences.
+
+Uses only the standard library, so it works in a plain venv.
+"""
+import csv
+import datetime
+import os
+import random
+import subprocess
+from statistics import mean, stdev
+
+
+# ---------- saving ----------
+
+def git_version():
+    """Short commit hash of the code that produced a result ('+dirty' if
+    there are uncommitted changes), or 'nogit' if Git isn't available."""
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        h = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=here,
+                           capture_output=True, text=True, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=here,
+                               capture_output=True, text=True, check=True).stdout.strip()
+        return h + ("+dirty" if dirty else "")
+    except Exception:
+        return "nogit"
+
+
+def save_rows(rows, label, folder="results"):
+    """Writes rows (a list of dicts) to results/<date>_<label>_<commit>.csv
+    and returns the path."""
+    os.makedirs(folder, exist_ok=True)
+    version = git_version()
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M")
+    path = os.path.join(folder, f"{stamp}_{label}_{version.replace('+', '-')}.csv")
+    for row in rows:
+        row["commit"] = version
+    fields = list(rows[0].keys())
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+def load_rows(path):
+    """Reads a CSV back, turning numeric columns into numbers."""
+    rows = []
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            for key, value in row.items():
+                try:
+                    row[key] = float(value)
+                except ValueError:
+                    pass
+            rows.append(row)
+    return rows
+
+
+# ---------- summarising ----------
+
+def bootstrap_ci(values, n_resamples=2000, level=0.95, seed=0):
+    """Confidence interval for the mean, by resampling the values with
+    replacement. No assumptions about the shape of the data."""
+    rng = random.Random(seed)
+    n = len(values)
+    means = sorted(mean(rng.choices(values, k=n)) for _ in range(n_resamples))
+    lo = means[int((1 - level) / 2 * n_resamples)]
+    hi = means[int((1 + level) / 2 * n_resamples) - 1]
+    return lo, hi
+
+
+def summarise(rows, metric, by=("layout", "strategy")):
+    """{(layout, strategy): {n, mean, sd, ci_lo, ci_hi}} for one metric."""
+    groups = {}
+    for r in rows:
+        groups.setdefault(tuple(r[k] for k in by), []).append(r[metric])
+    out = {}
+    for key, values in groups.items():
+        lo, hi = bootstrap_ci(values)
+        out[key] = {"n": len(values), "mean": mean(values),
+                    "sd": stdev(values) if len(values) > 1 else 0.0,
+                    "ci_lo": lo, "ci_hi": hi}
+    return out
+
+
+# ---------- comparing two strategies ----------
+
+def paired_difference(rows, metric, layout, a, b, n_perm=10_000, seed=0):
+    """How much does strategy b differ from strategy a on this metric?
+
+    Both strategies faced the same seeds, so we compare them seed by seed
+    and look at the differences (b minus a). Returns the mean difference,
+    its 95% interval, and a p-value from a sign-flip permutation test.
+    """
+    by_seed = {}
+    for r in rows:
+        if r["layout"] == layout and r["strategy"] in (a, b):
+            by_seed.setdefault(r["seed"], {})[r["strategy"]] = r[metric]
+    diffs = [d[b] - d[a] for d in by_seed.values() if a in d and b in d]
+    observed = mean(diffs)
+    lo, hi = bootstrap_ci(diffs, seed=seed)
+
+    # If the strategies made no difference, the sign of each seed's
+    # difference would be arbitrary. Flip signs at random and count how
+    # often the result is at least as extreme as the one we saw.
+    rng = random.Random(seed)
+    extreme = 0
+    for _ in range(n_perm):
+        flipped = mean(d if rng.random() < 0.5 else -d for d in diffs)
+        if abs(flipped) >= abs(observed) - 1e-12:
+            extreme += 1
+    p = (extreme + 1) / (n_perm + 1)
+    return {"n": len(diffs), "mean_diff": observed, "ci_lo": lo, "ci_hi": hi,
+            "p": p}

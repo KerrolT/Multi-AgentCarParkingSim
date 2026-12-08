@@ -2,15 +2,40 @@ from collections import deque
 
 # '#' wall, '.' road, 'E' entrance, 'X' exit
 # S standard bay, C compact bay, V EV bay, D disabled bay
-LAYOUT = [
-    "#############",
-    "#SSSSCCCVVDD#",
-    "#...........#",
-    "E...........X",
-    "#...........#",
-    "#SSSSCCCVVDD#",
-    "#############",
-]
+# Every layout has 22 bays so they can be compared fairly.
+LAYOUTS = {
+    # the Phase 3/4 layout: S8 C6 V4 D4
+    "baseline": [
+        "#############",
+        "#SSSSCCCVVDD#",
+        "#...........#",
+        "E...........X",
+        "#...........#",
+        "#SSSSCCCVVDD#",
+        "#############",
+    ],
+    # bays roughly in proportion to demand (60/20/12/8 %): S13 C4 V3 D2
+    "proportional": [
+        "#############",
+        "#SSSSSSSCCVD#",
+        "#...........#",
+        "E...........X",
+        "#...........#",
+        "#SSSSSSCCVVD#",
+        "#############",
+    ],
+    # standard bays on one side, specialist bays on the other: S11 C5 V3 D3
+    "split": [
+        "#############",
+        "#SSSSSSSSSSS#",
+        "#...........#",
+        "E...........X",
+        "#...........#",
+        "#CCCCCVVVDDD#",
+        "#############",
+    ],
+}
+LAYOUT = LAYOUTS["baseline"]    # default, kept for older code
 
 DIRS = [(-1, 0), (1, 0), (0, -1), (0, 1)]   # up, down, left, right
 
