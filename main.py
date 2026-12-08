@@ -5,7 +5,7 @@ from strategies import STRATEGIES
 
 
 def main():
-    seeds = range(30)
+    seeds = range(100)
     print("Running experiment...")
     rows, path = run_experiment(STRATEGIES, list(LAYOUTS), seeds,
                                 label="strategies-x-layouts")

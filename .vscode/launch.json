@@ -1,0 +1,23 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run experiments (main.py)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/main.py",
+      "python": "/home/kerrol/Projects/MA-CPS/venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Run viewer",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/viewer.py",
+      "python": "/home/kerrol/Projects/MA-CPS/venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    }
+  ]
+}
