@@ -40,6 +40,38 @@ def plot_metric(rows, metric, title, ylabel, path):
     return path
 
 
+def _rolling(values, window):
+    """Simple rolling average."""
+    out = []
+    for i in range(len(values)):
+        lo = max(0, i - window + 1)
+        out.append(sum(values[lo:i + 1]) / (i - lo + 1))
+    return out
+
+
+def plot_all_traces(traces, n_bays, title, path, window=20):
+    """Queue length over time for multiple strategies on one chart.
+
+    traces: dict of strategy_name -> trace list (each entry has 't', 'queue').
+    window: rolling-average window in steps.
+    """
+    fig, ax = plt.subplots(figsize=(11, 5))
+    for name, trace in sorted(traces.items()):
+        ts = [p["t"] for p in trace]
+        smoothed = _rolling([p["queue"] for p in trace], window)
+        ax.plot(ts, smoothed, label=name, linewidth=1.4)
+    ax.set_xlabel("time step")
+    ax.set_ylabel(f"entry queue length ({window}-step avg)")
+    ax.set_title(title)
+    ax.legend(fontsize=8, ncol=3)
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
 def plot_trace(trace, n_bays, title, path):
     """Occupancy and queue length over time for a single run."""
     ts = [p["t"] for p in trace]

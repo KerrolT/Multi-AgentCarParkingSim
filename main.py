@@ -19,7 +19,7 @@ def main():
 
     # Charts (needs matplotlib: pip install matplotlib)
     try:
-        from plots import plot_metric, plot_trace
+        from plots import plot_metric, plot_trace, plot_all_traces
     except ImportError:
         print("\nmatplotlib is not installed, so no charts were drawn.")
         print("Install it with:  pip install matplotlib")
@@ -32,6 +32,16 @@ def main():
                          layout="baseline", record_trace=True)
     plot_trace(one["trace"], 22, "One run: baseline layout, nearest_entrance",
                "results/trace.png")
+
+    print("Building per-strategy traces...")
+    traces = {}
+    for name, factory in STRATEGIES.items():
+        result = run_simulation(factory, seed=0, layout="baseline",
+                                steps=500, record_trace=True)
+        traces[name] = result["trace"]
+    plot_all_traces(traces, 22,
+                    "Queue length over time — all strategies (baseline layout, seed 0)",
+                    "results/all_traces.png")
     print("\nCharts saved in results/")
 
 
