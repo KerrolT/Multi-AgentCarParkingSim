@@ -80,12 +80,190 @@ class FillFromLeft(Strategy):
     def choose(self, car, options, cp):
         return best_by(options, lambda b: b.pos[1])   # smallest column first
 
+
+# --- Learning strategies ---
+
+class BayBandit(Strategy):
+    """Multi-armed bandit: one arm per bay position.
+
+    Maintains a value estimate V[bay_pos] updated via exponential moving
+    average each time a car leaves that bay. Reward = -search_steps, so
+    bays that are quick to reach accumulate higher values.
+    Epsilon decays slowly so the strategy shifts from explore to exploit.
+    """
+
+    def __init__(self, seed=0, epsilon=0.25, lr=0.15):
+        super().__init__(seed)
+        self.values = {}      # bay_pos -> estimated value (higher = better)
+        self.epsilon = epsilon
+        self.lr = lr
+        self.t = 0
+
+    def choose(self, car, options, cp):
+        self.t += 1
+        eps = self.epsilon / (1 + self.t / 500)
+        if self.rng.random() < eps:
+            return self.rng.choice(options)
+        return max(options, key=lambda b: self.values.get(b.pos, 0.0))
+
+    def on_left(self, car, bay):
+        reward = -car.search_steps
+        old = self.values.get(bay.pos, 0.0)
+        self.values[bay.pos] = old + self.lr * (reward - old)
+
+
+class QLearning(Strategy):
+    """Tabular Q-learning.
+
+    State: (car_type, occupancy_bucket, queue_bucket) — 36 possible states.
+    Actions: four meta-policies (near-entrance, near-exit, least-used, random)
+    that map to actual bay choices. Q-values updated via TD(0) on departure.
+    World state is cached each step via on_step since choose() has no world ref.
+    """
+
+    _OCC_THRESHOLDS = [0.33, 0.67]
+    _QUEUE_THRESHOLDS = [5, 10]
+
+    def __init__(self, seed=0, alpha=0.1, epsilon=0.3):
+        super().__init__(seed)
+        self.alpha = alpha
+        self.epsilon = epsilon
+        self.q = {}           # state -> [Q0, Q1, Q2, Q3]
+        self.pending = {}     # car_id -> (state, action_idx)
+        self._uses = {}       # bay_pos -> times used (for action 2)
+        self._occ = 0
+        self._n_bays = 22
+        self._queue_len = 0
+
+    def _bucket(self, value, thresholds):
+        for i, t in enumerate(thresholds):
+            if value < t:
+                return i
+        return len(thresholds)
+
+    def _state(self, car):
+        occ_ratio = self._occ / self._n_bays if self._n_bays else 0
+        return (car.type,
+                self._bucket(occ_ratio, self._OCC_THRESHOLDS),
+                self._bucket(self._queue_len, self._QUEUE_THRESHOLDS))
+
+    def _qvals(self, state):
+        if state not in self.q:
+            self.q[state] = [0.0, 0.0, 0.0, 0.0]
+        return self.q[state]
+
+    def _apply(self, action_idx, car, options, cp):
+        if action_idx == 0:
+            return min(options, key=lambda b: cp.distance(car.pos, b.pos))
+        if action_idx == 1:
+            return min(options, key=lambda b: cp.distance(b.pos, cp.exit))
+        if action_idx == 2:
+            return min(options, key=lambda b: (self._uses.get(b.pos, 0),
+                                               cp.distance(car.pos, b.pos)))
+        return self.rng.choice(options)
+
+    def on_step(self, world):
+        cp = world.car_park
+        self._n_bays = len(cp.bays)
+        self._occ = cp.occupancy()
+        self._queue_len = len(world.gate.entry_queue)
+
+    def choose(self, car, options, cp):
+        state = self._state(car)
+        qvals = self._qvals(state)
+        if self.rng.random() < self.epsilon:
+            action_idx = self.rng.randrange(4)
+        else:
+            action_idx = qvals.index(max(qvals))
+        self.pending[car.id] = (state, action_idx)
+        return self._apply(action_idx, car, options, cp)
+
+    def on_parked(self, car, bay):
+        self._uses[bay.pos] = self._uses.get(bay.pos, 0) + 1
+
+    def on_left(self, car, bay):
+        if car.id not in self.pending:
+            return
+        state, action_idx = self.pending.pop(car.id)
+        reward = -car.search_steps
+        qvals = self._qvals(state)
+        qvals[action_idx] += self.alpha * (reward - qvals[action_idx])
+
+
+class LinearFA(Strategy):
+    """Linear function approximation over (car, bay) feature vectors.
+
+    Features: normalised distance to entrance, distance to exit, type-match
+    flag, row occupancy fraction, global occupancy, normalised column index.
+    Score = w · features. Gradient update toward observed reward on departure.
+    """
+
+    N_FEATURES = 6
+
+    def __init__(self, seed=0, alpha=0.02, epsilon=0.2):
+        super().__init__(seed)
+        self.alpha = alpha
+        self.epsilon = epsilon
+        self.weights = [0.0] * self.N_FEATURES
+        self.pending = {}     # car_id -> feature vector used at choice time
+        self._occ = 0
+        self._n_bays = 22
+        self._row_occ = {}    # row index -> fraction of bays occupied
+
+    def _features(self, car, bay, cp):
+        max_d = cp.rows + cp.cols
+        return [
+            cp.distance(car.pos, bay.pos) / max_d,
+            cp.distance(bay.pos, cp.exit) / max_d,
+            1.0 if bay.kind == COMPATIBLE[car.type][0] else 0.0,
+            self._row_occ.get(bay.pos[0], 0.0),
+            self._occ / self._n_bays if self._n_bays else 0.0,
+            bay.pos[1] / (cp.cols - 1) if cp.cols > 1 else 0.0,
+        ]
+
+    def _score(self, features):
+        return sum(w * f for w, f in zip(self.weights, features))
+
+    def on_step(self, world):
+        cp = world.car_park
+        self._n_bays = len(cp.bays)
+        self._occ = cp.occupancy()
+        rows = {}
+        for pos, bay in cp.bays.items():
+            rows.setdefault(pos[0], []).append(bay.occupant is not None)
+        self._row_occ = {r: sum(v) / len(v) for r, v in rows.items()}
+
+    def choose(self, car, options, cp):
+        if self.rng.random() < self.epsilon:
+            chosen = self.rng.choice(options)
+            feats = self._features(car, chosen, cp)
+        else:
+            all_feats = [self._features(car, b, cp) for b in options]
+            best_i = max(range(len(options)),
+                         key=lambda i: self._score(all_feats[i]))
+            chosen = options[best_i]
+            feats = all_feats[best_i]
+        self.pending[car.id] = feats
+        return chosen
+
+    def on_left(self, car, bay):
+        if car.id not in self.pending:
+            return
+        feats = self.pending.pop(car.id)
+        error = -car.search_steps - self._score(feats)
+        for i in range(self.N_FEATURES):
+            self.weights[i] += self.alpha * error * feats[i]
+
+
 # name -> function that builds a fresh strategy from a seed
 STRATEGIES = {
     "nearest_entrance": lambda seed: NearestEntrance(seed),
-    "nearest_exit": lambda seed: NearestExit(seed),
-    "random": lambda seed: RandomChoice(seed),
-    "own_type_first": lambda seed: PreferOwnType(NearestEntrance(seed), seed),
-    "least_used": lambda seed: LeastUsed(seed),
-    "fill_left": lambda seed: FillFromLeft(seed),
+    "nearest_exit":     lambda seed: NearestExit(seed),
+    "random":           lambda seed: RandomChoice(seed),
+    "own_type_first":   lambda seed: PreferOwnType(NearestEntrance(seed), seed),
+    "least_used":       lambda seed: LeastUsed(seed),
+    "fill_left":        lambda seed: FillFromLeft(seed),
+    "bandit":           lambda seed: BayBandit(seed),
+    "q_learn":          lambda seed: QLearning(seed),
+    "linear_fa":        lambda seed: LinearFA(seed),
 }
