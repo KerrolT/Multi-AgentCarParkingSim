@@ -26,6 +26,16 @@ def git_version():
         return "nogit"
 
 
+def new_run_folder(parent="results"):
+    """Creates and returns parent/[yy.mm.dd - hh.mm.ss], e.g.
+    results/[26.12.11 - 03.15.42], so each run's files stay together.
+    Biggest unit first, so folders list in date order."""
+    stamp = datetime.datetime.now().strftime("[%y.%m.%d - %H.%M.%S]")
+    path = os.path.join(parent, stamp)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
 def save_rows(rows, label, folder="results"):
     """Writes rows (a list of dicts) to results/<date>_<label>_<commit>.csv
     and returns the path."""

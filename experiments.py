@@ -10,9 +10,10 @@ TABLE_METRICS = [
 ]
 
 
-def run_experiment(strategies, layouts, seeds, label="experiment", **kwargs):
-    """Every strategy x every layout x every seed. Saves a CSV and returns
-    (rows, path)."""
+def run_experiment(strategies, layouts, seeds, label="experiment",
+                   folder="results", **kwargs):
+    """Every strategy x every layout x every seed. Saves a CSV in folder and
+    returns (rows, path)."""
     rows = []
     total = len(strategies) * len(layouts) * len(seeds)
     done = 0
@@ -24,7 +25,7 @@ def run_experiment(strategies, layouts, seeds, label="experiment", **kwargs):
                              **result})
                 done += 1
         print(f"  finished layout '{layout}'  ({done}/{total} runs)")
-    path = save_rows(rows, label)
+    path = save_rows(rows, label, folder)
     return rows, path
 
 
