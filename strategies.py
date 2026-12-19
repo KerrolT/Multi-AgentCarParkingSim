@@ -18,7 +18,18 @@ class Strategy:
         cp: the car park map. Return one Bay from options."""
         raise NotImplementedError
 
+    learns = False    # True for strategies that improve with experience
+
     # Optional hooks, for strategies that keep state or learn.
+    def start_episode(self):
+        """Called at the start of every run. A learner carried over from
+        earlier runs (pre-training) must drop anything tied to the old run,
+        e.g. car ids, which restart from 0 in every run."""
+
+    def freeze(self):
+        """Stop exploring and stop updating: act greedily on what has been
+        learned so far. Does nothing for strategies that don't learn."""
+
     def on_step(self, world): pass
     def on_parked(self, car, bay): pass
     def on_left(self, car, bay): pass
@@ -57,6 +68,8 @@ class PreferOwnType(Strategy):
         own = [b for b in options if b.kind == own_kind]
         return self.base.choose(car, own or options, cp)
 
+    def start_episode(self): self.base.start_episode()
+    def freeze(self): self.base.freeze()
     def on_step(self, world): self.base.on_step(world)
     def on_parked(self, car, bay): self.base.on_parked(car, bay)
     def on_left(self, car, bay): self.base.on_left(car, bay)
@@ -84,6 +97,8 @@ class FillFromLeft(Strategy):
 # --- Learning strategies ---
 
 class BayBandit(Strategy):
+    learns = True
+
     """Multi-armed bandit: one arm per bay position.
 
     Maintains a value estimate V[bay_pos] updated via exponential moving
@@ -98,21 +113,29 @@ class BayBandit(Strategy):
         self.epsilon = epsilon
         self.lr = lr
         self.t = 0
+        self.frozen = False
+
+    def freeze(self):
+        self.frozen = True
 
     def choose(self, car, options, cp):
         self.t += 1
-        eps = self.epsilon / (1 + self.t / 500)
+        eps = 0.0 if self.frozen else self.epsilon / (1 + self.t / 500)
         if self.rng.random() < eps:
             return self.rng.choice(options)
         return max(options, key=lambda b: self.values.get(b.pos, 0.0))
 
     def on_left(self, car, bay):
+        if self.frozen:
+            return
         reward = -car.search_steps
         old = self.values.get(bay.pos, 0.0)
         self.values[bay.pos] = old + self.lr * (reward - old)
 
 
 class QLearning(Strategy):
+    learns = True
+
     """Tabular Q-learning.
 
     State: (car_type, occupancy_bucket, queue_bucket) — 36 possible states.
@@ -134,6 +157,14 @@ class QLearning(Strategy):
         self._occ = 0
         self._n_bays = 22
         self._queue_len = 0
+        self.frozen = False
+
+    def start_episode(self):
+        self.pending.clear()
+
+    def freeze(self):
+        self.frozen = True
+        self.epsilon = 0.0
 
     def _bucket(self, value, thresholds):
         for i, t in enumerate(thresholds):
@@ -184,6 +215,9 @@ class QLearning(Strategy):
     def on_left(self, car, bay):
         if car.id not in self.pending:
             return
+        if self.frozen:
+            self.pending.pop(car.id)
+            return
         state, action_idx = self.pending.pop(car.id)
         reward = -car.search_steps
         qvals = self._qvals(state)
@@ -191,6 +225,8 @@ class QLearning(Strategy):
 
 
 class LinearFA(Strategy):
+    learns = True
+
     """Linear function approximation over (car, bay) feature vectors.
 
     Features: normalised distance to entrance, distance to exit, type-match
@@ -209,6 +245,14 @@ class LinearFA(Strategy):
         self._occ = 0
         self._n_bays = 22
         self._row_occ = {}    # row index -> fraction of bays occupied
+        self.frozen = False
+
+    def start_episode(self):
+        self.pending.clear()
+
+    def freeze(self):
+        self.frozen = True
+        self.epsilon = 0.0
 
     def _features(self, car, bay, cp):
         max_d = cp.rows + cp.cols
@@ -250,6 +294,8 @@ class LinearFA(Strategy):
         if car.id not in self.pending:
             return
         feats = self.pending.pop(car.id)
+        if self.frozen:
+            return
         error = -car.search_steps - self._score(feats)
         for i in range(self.N_FEATURES):
             self.weights[i] += self.alpha * error * feats[i]

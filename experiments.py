@@ -1,5 +1,7 @@
 from metrics import save_rows, summarise, paired_difference
+from progress import Progress, parallel_map
 from simulation import run_simulation
+from strategies import STRATEGIES
 
 # the metrics shown in tables: (key, heading, better when...)
 TABLE_METRICS = [
@@ -10,38 +12,65 @@ TABLE_METRICS = [
 ]
 
 
+def _run_one(job):
+    # strategies are lambdas, which can't be sent to worker processes,
+    # so each job carries the strategy's name instead
+    name, layout, seed, kwargs = job
+    result = run_simulation(STRATEGIES[name], seed, layout=layout, **kwargs)
+    return {"layout": layout, "strategy": name, "seed": seed, **result}
+
+
 def run_experiment(strategies, layouts, seeds, label="experiment",
-                   folder="results", **kwargs):
+                   folder="results", workers=None, **kwargs):
     """Every strategy x every layout x every seed. Saves a CSV in folder and
-    returns (rows, path)."""
-    rows = []
-    total = len(strategies) * len(layouts) * len(seeds)
-    done = 0
-    for layout in layouts:
-        for name, factory in strategies.items():
-            for seed in seeds:
-                result = run_simulation(factory, seed, layout=layout, **kwargs)
+    returns (rows, path).
+
+    Runs in parallel when every strategy is a registered one (looked up by
+    name in STRATEGIES); otherwise one at a time. Same rows either way.
+    """
+    jobs = [(name, layout, seed, kwargs) for layout in layouts
+            for name in strategies for seed in seeds]
+    if all(STRATEGIES.get(n) is f for n, f in strategies.items()):
+        rows = parallel_map(_run_one, jobs, label, workers=workers)
+    else:
+        rows = []
+        bar = Progress(len(jobs), label)
+        try:
+            for name, layout, seed, kw in jobs:
+                result = run_simulation(strategies[name], seed, layout=layout,
+                                        **kw)
                 rows.append({"layout": layout, "strategy": name, "seed": seed,
                              **result})
-                done += 1
-        print(f"  finished layout '{layout}'  ({done}/{total} runs)")
+                bar.update()
+        except BaseException:
+            bar.close("failed")
+            raise
+        bar.close()
     path = save_rows(rows, label, folder)
     return rows, path
+
+
+def _widths(rows):
+    """Column widths that fit the longest layout and strategy names."""
+    lw = max([14] + [len(r["layout"]) + 2 for r in rows])
+    sw = max([18] + [len(r["strategy"]) + 2 for r in rows])
+    return lw, sw
 
 
 def print_table(rows, metric="queue_wait", heading=None):
     """Mean with 95% interval, one row per layout and strategy."""
     summary = summarise(rows, metric)
+    lw, sw = _widths(rows)
     print(f"\n{heading or metric}   (mean, 95% interval of the mean)")
-    print(f"{'layout':14s}{'strategy':18s}{'mean':>9s}   {'interval':>18s}")
-    print("-" * 61)
+    print(f"{'layout':{lw}s}{'strategy':{sw}s}{'mean':>9s}   {'interval':>18s}")
+    print("-" * (lw + sw + 29))
     last_layout = None
     for (layout, strategy), s in sorted(summary.items()):
         if last_layout is not None and layout != last_layout:
             print()
         last_layout = layout
         fmt = ".2f" if metric == "occupancy" else ".1f"
-        print(f"{layout:14s}{strategy:18s}{s['mean']:9{fmt}}   "
+        print(f"{layout:{lw}s}{strategy:{sw}s}{s['mean']:9{fmt}}   "
               f"[{s['ci_lo']:{fmt}}, {s['ci_hi']:{fmt}}]")
 
 
@@ -65,16 +94,17 @@ def print_comparisons(rows, metric, baseline, heading=None):
     """Each strategy against a baseline strategy, within each layout."""
     layouts = sorted({r["layout"] for r in rows})
     strategies = sorted({r["strategy"] for r in rows} - {baseline})
+    lw, sw = _widths(rows)
     print(f"\n{heading or metric}: difference from '{baseline}' "
           f"(negative = lower than baseline)")
-    print(f"{'layout':14s}{'strategy':18s}{'diff':>8s}   {'95% interval':>18s}"
+    print(f"{'layout':{lw}s}{'strategy':{sw}s}{'diff':>8s}   {'95% interval':>18s}"
           f"{'p':>9s}   verdict")
-    print("-" * 78)
+    print("-" * (lw + sw + 46))
     for layout in layouts:
         for strat in strategies:
             d = paired_difference(rows, metric, layout, baseline, strat)
             verdict = judge(d)
             p_text = "<0.001" if d["p"] < 0.001 else f"{d['p']:.3f}"
-            print(f"{layout:14s}{strat:18s}{d['mean_diff']:8.1f}   "
+            print(f"{layout:{lw}s}{strat:{sw}s}{d['mean_diff']:8.1f}   "
                   f"[{d['ci_lo']:6.1f}, {d['ci_hi']:6.1f}]{p_text:>9s}   {verdict}")
         print()

@@ -10,9 +10,9 @@ Run it on its own:  python sweep.py
 Each run saves its CSV and charts in results/sweeps/<date>_<time>/.
 """
 import os
-from concurrent.futures import ProcessPoolExecutor
 
 from metrics import new_run_folder, save_rows, summarise
+from progress import parallel_map
 from simulation import run_simulation
 from strategies import STRATEGIES
 
@@ -28,9 +28,8 @@ def _run_one(job):
             "seed": seed, **result}
 
 
-def _run_jobs(jobs, workers=None):
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(_run_one, jobs, chunksize=8))
+def _run_jobs(jobs, workers=None, label="runs"):
+    return parallel_map(_run_one, jobs, label, workers=workers)
 
 
 def run_sweep(layout, rates, seeds, steps=500, label=None, workers=None,
@@ -39,8 +38,7 @@ def run_sweep(layout, rates, seeds, steps=500, label=None, workers=None,
     Saves a CSV in folder and returns (rows, path)."""
     jobs = [(name, layout, rate, seed, steps, False)
             for rate in rates for name in STRATEGIES for seed in seeds]
-    print(f"  sweeping {len(jobs)} runs on layout '{layout}'...")
-    rows = _run_jobs(jobs, workers)
+    rows = _run_jobs(jobs, workers, label=f"sweep ({layout})")
     path = save_rows(rows, label or f"sweep-{layout}", folder)
     return rows, path
 
@@ -50,7 +48,7 @@ def collect_traces(layout, rate, seeds, steps=500, workers=None):
     jobs = [(name, layout, rate, seed, steps, True)
             for name in STRATEGIES for seed in seeds]
     traces = {}
-    for row in _run_jobs(jobs, workers):
+    for row in _run_jobs(jobs, workers, label="traces"):
         traces.setdefault(row["strategy"], []).append(row["trace"])
     return traces
 

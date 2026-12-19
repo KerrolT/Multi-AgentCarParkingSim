@@ -127,6 +127,7 @@ class Gate(Agent):
         self.turned_away = 0
         self.admitted = 0
         self.waits = {}          # car type -> list of waits
+        self.admit_log = []      # (step, car type, wait) for each admitted car
 
     def arrive(self, car):
         if len(self.entry_queue) >= self.max_queue:
@@ -161,6 +162,7 @@ class Gate(Agent):
             car.state = "to_bay"
             self.admitted += 1
             self.waits.setdefault(car.type, []).append(car.wait_steps)
+            self.admit_log.append((world.t, car.type, car.wait_steps))
         if self.release:
             car = self.exit_queue.popleft()
             cp.cars_at.pop(car.pos, None)

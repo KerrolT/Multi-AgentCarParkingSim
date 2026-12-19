@@ -162,3 +162,58 @@ def plot_mean_traces(traces, title, path, baseline=None, warmup=150,
     fig.savefig(path, dpi=150)
     plt.close(fig)
     return path
+
+
+def plot_learning_curves(curves, metric, title, ylabel, path, baseline,
+                         window=3):
+    """One panel per layout: each learner's metric over pre-training
+    episodes, minus the baseline strategy on the very same runs (paired),
+    as a mean over training sequences with a 95% band. Below zero means
+    the learner is beating the baseline.
+
+    Pairing matters: some training runs are simply busier than others, and
+    without it that shared noise swamps the learning.
+
+    curves: rows with layout, strategy, test_seed, episode and the metric,
+    including rows for the baseline strategy.
+    """
+    base = {(c["layout"], c["test_seed"], c["episode"]): c[metric]
+            for c in curves if c["strategy"] == baseline}
+    layouts = sorted({c["layout"] for c in curves})
+    learners = sorted({c["strategy"] for c in curves} - {baseline})
+    fig, axes = plt.subplots(1, len(layouts), figsize=(5 * len(layouts), 4.5),
+                             sharey=True, squeeze=False)
+    for ax, layout in zip(axes[0], layouts):
+        for name in learners:
+            per_ep = {}
+            for c in curves:
+                if c["layout"] == layout and c["strategy"] == name:
+                    key = (layout, c["test_seed"], c["episode"])
+                    per_ep.setdefault(c["episode"], []).append(
+                        c[metric] - base[key])
+            eps = sorted(per_ep)
+            means = [sum(per_ep[e]) / len(per_ep[e]) for e in eps]
+            halves = []
+            for e, m in zip(eps, means):
+                v = per_ep[e]
+                sd = (sum((x - m) ** 2 for x in v) / (len(v) - 1)) ** 0.5 \
+                    if len(v) > 1 else 0.0
+                halves.append(1.96 * sd / len(v) ** 0.5)
+            m = _rolling(means, window)
+            h = _rolling(halves, window)
+            line, = ax.plot(eps, m, label=name, linewidth=1.4)
+            ax.fill_between(eps, [a - b for a, b in zip(m, h)],
+                            [a + b for a, b in zip(m, h)],
+                            color=line.get_color(), alpha=0.15, linewidth=0)
+        ax.axhline(0, color="black", linewidth=0.8)
+        ax.set_title(layout)
+        ax.set_xlabel("pre-training episode")
+        ax.grid(alpha=0.3)
+    axes[0][0].set_ylabel(ylabel)
+    axes[0][-1].legend(fontsize=8)
+    fig.suptitle(title, fontsize=10)
+    fig.tight_layout()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path

@@ -4,6 +4,10 @@ from statistics import mean
 from agents import Car, Gate
 from environment import CarPark, LAYOUTS, CAR_TYPES, CAR_WEIGHTS
 
+# Steps while the empty car park fills up. Metrics ending in _late only
+# count what happens after this, so a run's start-up doesn't blur them.
+WARMUP_STEPS = 150
+
 
 class World:
     def __init__(self, max_queue, strategy, layout):
@@ -13,10 +17,13 @@ class World:
         self.parked = 0
         self.total_search = 0
         self.total_blocked = 0
+        self.t = 0                # current step, kept up to date by Simulation
+        self.parked_log = []      # (step, search_steps) for each parked car
 
     def record_parked(self, car):
         self.parked += 1
         self.total_search += car.search_steps
+        self.parked_log.append((self.t, car.search_steps))
 
 
 class Simulation:
@@ -27,11 +34,20 @@ class Simulation:
     """
 
     def __init__(self, strategy_factory, seed, layout="baseline",
-                 arrival_rate=0.3, max_queue=15):
+                 arrival_rate=0.3, max_queue=15, strategy=None,
+                 late_from=WARMUP_STEPS):
+        """strategy: pass an existing strategy object (e.g. one pre-trained
+        on earlier runs) instead of building a fresh one from the factory."""
         self.grid = LAYOUTS[layout] if isinstance(layout, str) else layout
         self.arrival_rate = arrival_rate
         self.rng = random.Random(seed)                    # arrivals only
-        self.strategy = strategy_factory(seed + 10_000)   # its own stream
+        if strategy is None:
+            strategy = strategy_factory(seed + 10_000)    # its own stream
+        self.strategy = strategy
+        self.strategy.start_episode()
+        self.late_from = late_from
+        self.arrivals_late = 0
+        self.turned_away_late = 0
         self.world = World(max_queue, self.strategy, self.grid)
         self.n_bays = len(self.world.car_park.bays)
         self.cars = []
@@ -44,12 +60,17 @@ class Simulation:
     def step(self):
         """Advance the simulation by one time step."""
         world = self.world
+        world.t = self.t
+        late = self.t >= self.late_from
         if self.rng.random() < self.arrival_rate:
             car_type = self.rng.choices(CAR_TYPES, weights=CAR_WEIGHTS)[0]
             car = Car(self.next_id, car_type, self.rng.randint(20, 100))
             self.next_id += 1
+            self.arrivals_late += late
             if world.gate.arrive(car):
                 self.cars.append(car)
+            else:
+                self.turned_away_late += late
 
         self.strategy.on_step(world)
         world.gate.step(world)
@@ -96,18 +117,30 @@ class Simulation:
         for car_type in CAR_TYPES:
             waits = g.waits.get(car_type, [])
             result[f"wait_{car_type}"] = mean(waits) if waits else 0
+
+        # the same, counting only cars after the warm-up
+        late_waits = [w for t, _, w in g.admit_log if t >= self.late_from]
+        late_drives = [d for t, d in self.world.parked_log if t >= self.late_from]
+        result["queue_wait_late"] = mean(late_waits) if late_waits else 0
+        result["drive_to_bay_late"] = mean(late_drives) if late_drives else 0
+        result["turned_away_late"] = self.turned_away_late
+        result["turned_away_pct_late"] = (100 * self.turned_away_late
+                                          / self.arrivals_late
+                                          if self.arrivals_late else 0)
         return result
 
 
 def run_simulation(strategy_factory, seed, layout="baseline", steps=500,
                    arrival_rate=0.3, max_queue=15, verbose=False,
-                   record_trace=False):
+                   record_trace=False, strategy=None):
     """Run a whole simulation and return its metrics dictionary.
 
     layout: a name from LAYOUTS (or a list of strings).
     record_trace: also return a per-step trace under the key "trace".
+    strategy: an existing strategy object to use (e.g. pre-trained).
     """
-    sim = Simulation(strategy_factory, seed, layout, arrival_rate, max_queue)
+    sim = Simulation(strategy_factory, seed, layout, arrival_rate, max_queue,
+                     strategy=strategy)
     trace = []
     for t in range(steps):
         sim.step()
