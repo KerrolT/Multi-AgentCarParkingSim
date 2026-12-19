@@ -34,6 +34,17 @@ LAYOUTS = {
         "#CCCCCVVVDDD#",
         "#############",
     ],
+    # Baseline with entrance and exit swapped to distinguish
+    # leftmost-bay selection from nearest-entrance selection.
+    "reversed_baseline": [
+        "#############",
+        "#SSSSCCCVVDD#",
+        "#...........#",
+        "X...........E",
+        "#...........#",
+        "#SSSSCCCVVDD#",
+        "#############",
+    ],
 }
 LAYOUT = LAYOUTS["baseline"]    # default, kept for older code
 
