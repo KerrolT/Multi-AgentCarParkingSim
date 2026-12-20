@@ -91,11 +91,22 @@ class CarPark:
                     self.entrance = (r, c)
                 elif ch == "X":
                     self.exit = (r, c)
+        # The map never changes, so routing data is worked out once here.
+        # Neighbour lists keep DIRS order: BFS breaks ties between equally
+        # short routes by that order, so changing it would change results.
+        self.road = frozenset((r, c) for r in range(self.rows)
+                              for c in range(self.cols)
+                              if layout[r][c] in ".EX")
+        self.neighbours = {}
+        for r in range(self.rows):
+            for c in range(self.cols):
+                self.neighbours[(r, c)] = tuple(
+                    (r + dr, c + dc) for dr, dc in DIRS
+                    if 0 <= r + dr < self.rows and 0 <= c + dc < self.cols)
+        self._distance_cache = {}
 
     def is_road(self, pos):
-        r, c = pos
-        return (0 <= r < self.rows and 0 <= c < self.cols
-                and self.layout[r][c] in ".EX")
+        return pos in self.road
 
     def free_compatible_bays(self, car_type):
         kinds = COMPATIBLE[car_type]
@@ -107,22 +118,32 @@ class CarPark:
 
     def find_path(self, start, goal, blocked):
         """Breadth-first search. Returns the list of cells to walk through
-        (excluding start, including goal), or None if there is no route."""
+        (excluding start, including goal), or None if there is no route.
+
+        Cells other than the goal must be road and not in blocked. The
+        search stops as soon as the goal is first reached: its parent is
+        fixed then, so searching on could not change the route."""
+        if start == goal:
+            return []
+        road = self.road
+        neighbours = self.neighbours
         frontier = deque([start])
         came_from = {start: None}
-        while frontier:
+        found = False
+        while frontier and not found:
             cur = frontier.popleft()
-            if cur == goal:
-                break
-            for dr, dc in DIRS:
-                nxt = (cur[0] + dr, cur[1] + dc)
+            for nxt in neighbours[cur]:
                 if nxt in came_from:
                     continue
-                if nxt != goal and (not self.is_road(nxt) or nxt in blocked):
+                if nxt == goal:
+                    came_from[nxt] = cur
+                    found = True
+                    break
+                if nxt not in road or nxt in blocked:
                     continue
                 came_from[nxt] = cur
                 frontier.append(nxt)
-        if goal not in came_from:
+        if not found:
             return None
         path = []
         cur = goal
@@ -133,9 +154,15 @@ class CarPark:
         return path
 
     def distance(self, start, goal):
-        """Number of steps from start to goal, ignoring other cars."""
-        path = self.find_path(start, goal, set())
-        return len(path) if path is not None else UNREACHABLE
+        """Number of steps from start to goal, ignoring other cars.
+        Depends only on the fixed map, so each answer is cached."""
+        key = (start, goal)
+        d = self._distance_cache.get(key)
+        if d is None:
+            path = self.find_path(start, goal, frozenset())
+            d = len(path) if path is not None else UNREACHABLE
+            self._distance_cache[key] = d
+        return d
 
     def render(self):
         lines = []

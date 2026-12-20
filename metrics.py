@@ -7,6 +7,7 @@ import datetime
 import os
 import random
 import subprocess
+from math import fsum
 from statistics import mean, stdev
 
 
@@ -59,10 +60,15 @@ def load_rows(path):
     with open(path, newline="") as f:
         for row in csv.DictReader(f):
             for key, value in row.items():
+                # whole numbers come back as int (seeds, episodes, counts),
+                # so loaded rows match the rows a fresh run returns
                 try:
-                    row[key] = float(value)
+                    row[key] = int(value)
                 except ValueError:
-                    pass
+                    try:
+                        row[key] = float(value)
+                    except ValueError:
+                        pass
             rows.append(row)
     return rows
 
@@ -74,7 +80,11 @@ def bootstrap_ci(values, n_resamples=2000, level=0.95, seed=0):
     replacement. No assumptions about the shape of the data."""
     rng = random.Random(seed)
     n = len(values)
-    means = sorted(mean(rng.choices(values, k=n)) for _ in range(n_resamples))
+    # fsum(...) / n, not statistics.mean: mean() does exact fraction
+    # arithmetic and is ~20x slower here. The two agree to the last bit
+    # or two of a float, far below anything that is reported.
+    means = sorted(fsum(rng.choices(values, k=n)) / n
+                   for _ in range(n_resamples))
     lo = means[int((1 - level) / 2 * n_resamples)]
     hi = means[int((1 + level) / 2 * n_resamples) - 1]
     return lo, hi
@@ -115,9 +125,12 @@ def paired_difference(rows, metric, layout, a, b, n_perm=10_000, seed=0):
     # difference would be arbitrary. Flip signs at random and count how
     # often the result is at least as extreme as the one we saw.
     rng = random.Random(seed)
+    rand = rng.random
+    n = len(diffs)
     extreme = 0
     for _ in range(n_perm):
-        flipped = mean(d if rng.random() < 0.5 else -d for d in diffs)
+        # same random draws in the same order as before; fsum as above
+        flipped = fsum([d if rand() < 0.5 else -d for d in diffs]) / n
         if abs(flipped) >= abs(observed) - 1e-12:
             extreme += 1
     p = (extreme + 1) / (n_perm + 1)

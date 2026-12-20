@@ -6,12 +6,17 @@ one free bay to choose from. Sweeping the rate shows where each strategy
 starts to break down, and averaging traces over many seeds stops one lucky
 or unlucky seed from deciding what the chart looks like.
 
-Run it on its own:  python sweep.py
-Each run saves its CSV and charts in results/sweeps/<date>_<time>/.
+  python sweep.py                  the full sweep (30 seeds, proportional)
+  python sweep.py --quick          10 seeds, into results/quick/sweeps/
+  python sweep.py --from latest    redraw the newest sweep's tables and charts
+  python sweep.py --layouts split --strategies bandit,least_used
+
+Each run saves its CSV and charts in results/sweeps/[yy.mm.dd - hh.mm.ss]/.
 """
 import os
 
-from metrics import new_run_folder, save_rows, summarise
+import cli
+from metrics import new_run_folder, load_rows, save_rows, summarise
 from progress import parallel_map
 from simulation import run_simulation
 from strategies import STRATEGIES
@@ -33,20 +38,24 @@ def _run_jobs(jobs, workers=None, label="runs"):
 
 
 def run_sweep(layout, rates, seeds, steps=500, label=None, workers=None,
-              folder="results"):
+              folder="results", strategies=None):
     """Every strategy x every arrival rate x every seed on one layout.
-    Saves a CSV in folder and returns (rows, path)."""
+    Saves a CSV in folder and returns (rows, path).
+    strategies: names to include (default: all)."""
     jobs = [(name, layout, rate, seed, steps, False)
-            for rate in rates for name in STRATEGIES for seed in seeds]
+            for rate in rates for name in (strategies or STRATEGIES)
+            for seed in seeds]
     rows = _run_jobs(jobs, workers, label=f"sweep ({layout})")
     path = save_rows(rows, label or f"sweep-{layout}", folder)
     return rows, path
 
 
-def collect_traces(layout, rate, seeds, steps=500, workers=None):
-    """{strategy: [trace for each seed]} at one arrival rate."""
+def collect_traces(layout, rate, seeds, steps=500, workers=None,
+                   strategies=None):
+    """{strategy: [trace for each seed]} at one arrival rate.
+    strategies: names to include (default: all)."""
     jobs = [(name, layout, rate, seed, steps, True)
-            for name in STRATEGIES for seed in seeds]
+            for name in (strategies or STRATEGIES) for seed in seeds]
     traces = {}
     for row in _run_jobs(jobs, workers, label="traces"):
         traces.setdefault(row["strategy"], []).append(row["trace"])
@@ -66,16 +75,50 @@ def print_sweep_table(rows, metric, heading=None):
                                    for r in rates))
 
 
-def main():
+LAYOUT = "proportional"
+RATES = [0.15, 0.2, 0.25, 0.3]
+SEEDS = 30
+QUICK_SEEDS = 10
+RUN_CSV = "*_sweep-*.csv"
+
+
+def main(argv=None):
     # save into this project's results/ folder wherever it is run from
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
-    layout = "proportional"
-    rates = [0.15, 0.2, 0.25, 0.3]
-    seeds = range(30)
+    from environment import LAYOUTS
+    args = cli.parse("Arrival-rate sweep on one layout.",
+                     f"{QUICK_SEEDS} seeds, saved in results/quick/sweeps/",
+                     argv)
+    strategies = cli.pick(list(STRATEGIES), args.strategies, "strategy")
+    parent = cli.results_parent("sweeps", args.quick)
 
-    out = new_run_folder(os.path.join("results", "sweeps"))
-    rows, path = run_sweep(layout, rates, seeds, folder=out)
+    if args.from_:
+        run = cli.find_run(args.from_, parent, RUN_CSV)
+        rows = cli.keep_rows(load_rows(cli.find_csv(run, RUN_CSV)),
+                             strategies if args.strategies else None)
+        if not rows:
+            raise SystemExit(f"Nothing in {run} matches those filters.")
+        layout = rows[0]["layout"]
+        out = cli.chart_folder(run, bool(args.strategies))
+        print(f"Redrawing from {run} ({len(rows)} saved runs, no simulation)")
+        report(rows, layout, out)
+        return
+
+    layouts = cli.pick(list(LAYOUTS), args.layouts, "layout") \
+        if args.layouts else [LAYOUT]
+    if len(layouts) != 1:
+        raise SystemExit("A sweep runs on one layout: give one with --layouts.")
+    layout = layouts[0]
+    seeds = range(args.seeds or (QUICK_SEEDS if args.quick else SEEDS))
+    out = new_run_folder(parent)
+    rows, path = run_sweep(layout, RATES, seeds, folder=out,
+                           strategies=strategies)
     print(f"Saved {len(rows)} runs to {path}")
+    report(rows, layout, out)
+
+
+def report(rows, layout, out):
+    """Tables and charts for a sweep (fresh or reloaded)."""
     for metric, heading in [("queue_wait", "queue wait (steps)"),
                             ("turned_away_pct", "turned away (%)"),
                             ("drive_to_bay", "drive to bay (steps)"),
