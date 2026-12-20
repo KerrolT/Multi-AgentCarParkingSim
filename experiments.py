@@ -8,6 +8,7 @@ TABLE_METRICS = [
     ("queue_wait", "queue wait (steps)"),
     ("wait_standard", "standard-car wait"),
     ("turned_away", "cars turned away"),
+    ("compact_in_s", "compact cars in standard bays (%)"),
     ("occupancy", "occupancy"),
 ]
 

@@ -18,12 +18,13 @@ class World:
         self.total_search = 0
         self.total_blocked = 0
         self.t = 0                # current step, kept up to date by Simulation
-        self.parked_log = []      # (step, search_steps) for each parked car
+        self.parked_log = []      # (step, search_steps, car type, bay kind)
 
     def record_parked(self, car):
         self.parked += 1
         self.total_search += car.search_steps
-        self.parked_log.append((self.t, car.search_steps))
+        self.parked_log.append((self.t, car.search_steps, car.type,
+                                car.bay.kind))
 
 
 class Simulation:
@@ -120,14 +121,29 @@ class Simulation:
 
         # the same, counting only cars after the warm-up
         late_waits = [w for t, _, w in g.admit_log if t >= self.late_from]
-        late_drives = [d for t, d in self.world.parked_log if t >= self.late_from]
+        late_drives = [d for t, d, *_ in self.world.parked_log
+                       if t >= self.late_from]
         result["queue_wait_late"] = mean(late_waits) if late_waits else 0
         result["drive_to_bay_late"] = mean(late_drives) if late_drives else 0
         result["turned_away_late"] = self.turned_away_late
         result["turned_away_pct_late"] = (100 * self.turned_away_late
                                           / self.arrivals_late
                                           if self.arrivals_late else 0)
+
+        # % of parked compact cars that took a standard bay. Compact is the
+        # only type with a fallback, and each one in an S bay is one bay
+        # fewer for standard cars (60% of arrivals, S bays only)
+        compact = [(t, kind) for t, _, car_type, kind in self.world.parked_log
+                   if car_type == "compact"]
+        late = [kind for t, kind in compact if t >= self.late_from]
+        result["compact_in_s"] = _pct_standard([k for _, k in compact])
+        result["compact_in_s_late"] = _pct_standard(late)
         return result
+
+
+def _pct_standard(kinds):
+    """% of the given bay kinds that are standard (S)."""
+    return 100 * kinds.count("S") / len(kinds) if kinds else 0
 
 
 def run_simulation(strategy_factory, seed, layout="baseline", steps=500,

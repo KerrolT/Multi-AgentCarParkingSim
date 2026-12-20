@@ -56,7 +56,8 @@ def traces_from_rows(rows, strategies=None):
 def report(rows, traces, trace_layout, out):
     """Tables, comparisons and charts for a set of runs (fresh or reloaded)."""
     for metric, heading in TABLE_METRICS:
-        print_table(rows, metric, heading)
+        if metric in rows[0]:       # older runs lack newer metrics
+            print_table(rows, metric, heading)
 
     print_comparisons(rows, "queue_wait", baseline=BASELINE,
                       heading="queue wait")

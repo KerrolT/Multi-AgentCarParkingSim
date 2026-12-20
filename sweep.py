@@ -122,8 +122,10 @@ def report(rows, layout, out):
     for metric, heading in [("queue_wait", "queue wait (steps)"),
                             ("turned_away_pct", "turned away (%)"),
                             ("drive_to_bay", "drive to bay (steps)"),
+                            ("compact_in_s", "compact cars in standard bays (%)"),
                             ("occupancy", "occupancy")]:
-        print_sweep_table(rows, metric, heading)
+        if metric in rows[0]:       # older runs lack newer metrics
+            print_sweep_table(rows, metric, heading)
 
     try:
         from plots import plot_sweep

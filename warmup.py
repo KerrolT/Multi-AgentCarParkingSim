@@ -47,7 +47,8 @@ def _curve_row(layout, name, test_seed, episode, result):
     return {"layout": layout, "strategy": name, "test_seed": test_seed,
             "episode": episode,
             **{k: result[k] for k in ("queue_wait_late", "drive_to_bay_late",
-                                      "turned_away_late")}}
+                                      "turned_away_late",
+                                      "compact_in_s_late")}}
 
 
 # Each job carries its settings (episodes) rather than reading the module
@@ -167,6 +168,10 @@ def report(rows, curves, episodes, out):
                 f"queue wait after step {WARMUP_STEPS} (steps)")
     print_table(rows, "turned_away_late",
                 f"cars turned away after step {WARMUP_STEPS}")
+    if "compact_in_s_late" in rows[0]:      # not in runs before 2026-12-20
+        print_table(rows, "compact_in_s_late",
+                    f"compact cars in standard bays after step "
+                    f"{WARMUP_STEPS} (%)")
     print_comparisons(rows, "queue_wait_late", baseline=BASELINE,
                       heading=f"queue wait after step {WARMUP_STEPS}")
 
