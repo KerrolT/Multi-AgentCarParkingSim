@@ -20,7 +20,10 @@ def git_version():
         here = os.path.dirname(os.path.abspath(__file__))
         h = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=here,
                            capture_output=True, text=True, check=True).stdout.strip()
-        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=here,
+        # results/ is left out: a run's own first CSV is untracked, and
+        # would otherwise mark every later file from the same run dirty
+        dirty = subprocess.run(["git", "status", "--porcelain", "--", ".",
+                                ":(exclude)results"], cwd=here,
                                capture_output=True, text=True, check=True).stdout.strip()
         return h + ("+dirty" if dirty else "")
     except Exception:
