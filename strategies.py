@@ -40,6 +40,20 @@ def best_by(options, key):
     return min(options, key=key)
 
 
+def parking_reward(car, bay, compact_penalty=0.0):
+    """Reward a learner gets when a car leaves its bay.
+
+    Base reward: -search_steps (the car's own drive time). That cannot see
+    the cost a compact car in a standard bay puts on the *next* standard
+    car, so with compact_penalty > 0 that case loses compact_penalty more.
+    compact_penalty=0 gives the original reward exactly.
+    """
+    reward = -car.search_steps
+    if compact_penalty and car.type == "compact" and bay.kind == "S":
+        reward -= compact_penalty
+    return reward
+
+
 class NearestEntrance(Strategy):
     def choose(self, car, options, cp):
         return best_by(options, lambda b: cp.distance(car.pos, b.pos))
@@ -107,8 +121,9 @@ class BayBandit(Strategy):
     Epsilon decays slowly so the strategy shifts from explore to exploit.
     """
 
-    def __init__(self, seed=0, epsilon=0.25, lr=0.15):
+    def __init__(self, seed=0, epsilon=0.25, lr=0.15, compact_penalty=0.0):
         super().__init__(seed)
+        self.compact_penalty = compact_penalty
         self.values = {}      # bay_pos -> estimated value (higher = better)
         self.epsilon = epsilon
         self.lr = lr
@@ -128,7 +143,7 @@ class BayBandit(Strategy):
     def on_left(self, car, bay):
         if self.frozen:
             return
-        reward = -car.search_steps
+        reward = parking_reward(car, bay, self.compact_penalty)
         old = self.values.get(bay.pos, 0.0)
         self.values[bay.pos] = old + self.lr * (reward - old)
 
@@ -147,8 +162,9 @@ class QLearning(Strategy):
     _OCC_THRESHOLDS = [0.33, 0.67]
     _QUEUE_THRESHOLDS = [5, 10]
 
-    def __init__(self, seed=0, alpha=0.1, epsilon=0.3):
+    def __init__(self, seed=0, alpha=0.1, epsilon=0.3, compact_penalty=0.0):
         super().__init__(seed)
+        self.compact_penalty = compact_penalty
         self.alpha = alpha
         self.epsilon = epsilon
         self.q = {}           # state -> [Q0, Q1, Q2, Q3]
@@ -219,7 +235,7 @@ class QLearning(Strategy):
             self.pending.pop(car.id)
             return
         state, action_idx = self.pending.pop(car.id)
-        reward = -car.search_steps
+        reward = parking_reward(car, bay, self.compact_penalty)
         qvals = self._qvals(state)
         qvals[action_idx] += self.alpha * (reward - qvals[action_idx])
 
@@ -245,8 +261,10 @@ class LinearFA(Strategy):
 
     N_FEATURES = 6
 
-    def __init__(self, seed=0, alpha=0.02, epsilon=0.2, bias=True):
+    def __init__(self, seed=0, alpha=0.02, epsilon=0.2, bias=True,
+                 compact_penalty=0.0):
         super().__init__(seed)
+        self.compact_penalty = compact_penalty
         self.alpha = alpha
         self.epsilon = epsilon
         self.bias = bias
@@ -307,7 +325,8 @@ class LinearFA(Strategy):
         feats = self.pending.pop(car.id)
         if self.frozen:
             return
-        error = -car.search_steps - self._score(feats)
+        error = (parking_reward(car, bay, self.compact_penalty)
+                 - self._score(feats))
         for i in range(self.n_features):
             self.weights[i] += self.alpha * error * feats[i]
 
