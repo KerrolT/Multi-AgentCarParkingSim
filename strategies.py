@@ -331,6 +331,208 @@ class LinearFA(Strategy):
             self.weights[i] += self.alpha * error * feats[i]
 
 
+
+# --- Traffic-cost learners (2026-12-21) ---
+
+SHAPED_PENALTY = 20         # compact_penalty of the hand-shaped (_shaped) arm
+TURNED_AWAY_COST = 60       # car-steps charged per turned-away car (about one
+                            # mean park time), so turning cars away never pays
+
+
+class TrafficCost:
+    """Measures the traffic the whole car park is causing, step by step.
+
+    Each step costs (cars in the entry queue) + (cars driving to a bay),
+    plus TURNED_AWAY_COST for each car turned away at a full queue. Summed
+    over a run, the first two are total queue wait + total drive time: the
+    measured objective, not a rule about which bay to pick. take() returns
+    the cost since the last call and starts a new count.
+    """
+
+    def __init__(self, turned_away_cost=TURNED_AWAY_COST):
+        self.turned_away_cost = turned_away_cost
+        self.reset()
+
+    def reset(self):
+        self.cost = 0.0
+        self._turned_away = None
+
+    def on_step(self, world):
+        gate = world.gate
+        driving = sum(c.state == "to_bay" for c in world.car_park.cars_at.values())
+        self.cost += len(gate.entry_queue) + driving
+        if self._turned_away is not None:
+            self.cost += self.turned_away_cost * (gate.turned_away - self._turned_away)
+        self._turned_away = gate.turned_away
+
+    def take(self):
+        cost, self.cost = self.cost, 0.0
+        return cost
+
+
+class TypeBandit(BayBandit):
+    """Bandit with one value per (car type, bay) instead of per bay, so it
+    can tell a compact car's choice from a standard car's.
+
+    reward="drive": updated on departure toward parking_reward (drive time,
+    minus compact_penalty if given). reward="traffic": a choice is charged
+    the traffic cost from that choice until the next car's choice. A bandit
+    has no state or next step, so it cannot look further ahead than that.
+    """
+
+    def __init__(self, seed=0, epsilon=0.25, lr=0.15, compact_penalty=0.0,
+                 reward="drive", turned_away_cost=TURNED_AWAY_COST):
+        super().__init__(seed, epsilon, lr, compact_penalty)
+        self.reward = reward
+        self.meter = TrafficCost(turned_away_cost)
+        self._pending = None    # (car id, value key) of the latest choice
+
+    def start_episode(self):
+        self._settle()
+        self.meter.reset()
+
+    def _settle(self):
+        """Traffic mode: charge the latest choice with the cost since it."""
+        if self._pending is not None and not self.frozen:
+            key = self._pending[1]
+            old = self.values.get(key, 0.0)
+            self.values[key] = old + self.lr * (-self.meter.take() - old)
+        self._pending = None
+
+    def on_step(self, world):
+        if self.reward == "traffic":
+            self.meter.on_step(world)
+
+    def choose(self, car, options, cp):
+        if self.reward == "traffic" and (self._pending is None or self._pending[0] != car.id):
+            self._settle()
+        self.t += 1
+        eps = 0.0 if self.frozen else self.epsilon / (1 + self.t / 500)
+        if self.rng.random() < eps:
+            bay = self.rng.choice(options)
+        else:
+            bay = max(options, key=lambda b: self.values.get((car.type, b.pos), 0.0))
+        if self.reward == "traffic":
+            self._pending = (car.id, (car.type, bay.pos))
+        return bay
+
+    def on_left(self, car, bay):
+        if self.frozen or self.reward != "drive":
+            return
+        key = (car.type, bay.pos)
+        target = parking_reward(car, bay, self.compact_penalty)
+        old = self.values.get(key, 0.0)
+        self.values[key] = old + self.lr * (target - old)
+
+
+class TrafficQLearning(Strategy):
+    """Q-learning with a discount factor, rewarded by the traffic cost.
+
+    One decision per arriving car. A decision is charged the traffic cost
+    until the next car's decision, and bootstraps from that next decision:
+        Q(s,a) += alpha * (-cost + gamma * max_a' Q(s',a') - Q(s,a))
+    so a choice that causes queueing later (a compact car taking a standard
+    bay a standard car then waits for) is charged for it, discounted.
+    gamma = 0.95 looks about 20 decisions ahead; a blocked standard bay
+    costs for about 12 (mean park time 60 steps, a car every ~5 steps).
+    Intervals between decisions vary; discounting is per decision, not per
+    step (a simplification).
+
+    State: car type, occupancy, queue length, free standard bays and free
+    compact bays (coarse buckets), so the next state shows what a choice
+    changed. Action: which compatible bay type to use (compact cars: C or
+    S; other types have one), then the nearest bay of it. Nothing tells it
+    that compact cars belong in compact bays: it has to learn that.
+    """
+    learns = True
+
+    _OCC = [0.33, 0.67]
+    _QUEUE = [5, 10]
+    _FREE = [1, 3]           # free bays of a kind: 0, 1-2, 3+
+
+    def __init__(self, seed=0, alpha=0.1, gamma=0.95, epsilon=0.3,
+                 turned_away_cost=TURNED_AWAY_COST):
+        super().__init__(seed)
+        self.alpha = alpha
+        self.gamma = gamma
+        self.epsilon = epsilon
+        self.meter = TrafficCost(turned_away_cost)
+        self.q = {}               # state -> {bay kind: value}
+        self.n = 0                # decisions made, for the epsilon decay
+        self._pending = None      # (car id, state, kind) of the latest decision
+        self._world = None
+        self.frozen = False
+
+    def freeze(self):
+        self.frozen = True
+        self.epsilon = 0.0
+
+    def start_episode(self):
+        # the run's last decision has no next one: terminal update
+        if self._pending is not None and not self.frozen:
+            _, s, a = self._pending
+            qs = self._qs(s)
+            qs[a] += self.alpha * (-self.meter.take() - qs[a])
+        self._pending = None
+        self.meter.reset()
+
+    def on_step(self, world):
+        self._world = world
+        self.meter.on_step(world)
+
+    @staticmethod
+    def _bucket(value, thresholds):
+        for i, t in enumerate(thresholds):
+            if value < t:
+                return i
+        return len(thresholds)
+
+    def _state(self, car, cp):
+        free = {}
+        for b in cp.bays.values():
+            if b.is_free():
+                free[b.kind] = free.get(b.kind, 0) + 1
+        queue = len(self._world.gate.entry_queue) if self._world else 0
+        return (car.type,
+                self._bucket(cp.occupancy() / len(cp.bays), self._OCC),
+                self._bucket(queue, self._QUEUE),
+                self._bucket(free.get("S", 0), self._FREE),
+                self._bucket(free.get("C", 0), self._FREE))
+
+    def _qs(self, state):
+        if state not in self.q:
+            self.q[state] = {k: 0.0 for k in COMPATIBLE[state[0]]}
+        return self.q[state]
+
+    def choose(self, car, options, cp):
+        kinds = [k for k in COMPATIBLE[car.type] if any(b.kind == k for b in options)]
+        if self._pending is not None and self._pending[0] == car.id:
+            # same car choosing again (its bay was taken): keep its decision
+            _, s, kind = self._pending
+            if kind not in kinds:
+                qs = self._qs(s)
+                kind = max(kinds, key=lambda k: qs[k])
+                self._pending = (car.id, s, kind)
+        else:
+            s = self._state(car, cp)
+            qs = self._qs(s)
+            if self._pending is not None and not self.frozen:
+                _, ps, pa = self._pending
+                pq = self._qs(ps)
+                target = -self.meter.take() + self.gamma * max(qs[k] for k in kinds)
+                pq[pa] += self.alpha * (target - pq[pa])
+            else:
+                self.meter.take()
+            self.n += 1
+            eps = 0.0 if self.frozen else self.epsilon / (1 + self.n / 500)
+            if self.rng.random() < eps:
+                kind = self.rng.choice(kinds)
+            else:
+                kind = max(kinds, key=lambda k: qs[k])
+            self._pending = (car.id, s, kind)
+        return best_by([b for b in options if b.kind == kind],
+                       lambda b: cp.distance(car.pos, b.pos))
+
 # name -> function that builds a fresh strategy from a seed
 STRATEGIES = {
     "nearest_entrance": lambda seed: NearestEntrance(seed),
@@ -342,6 +544,14 @@ STRATEGIES = {
     "bay_bandit":       lambda seed: BayBandit(seed),
     "rule_bandit":      lambda seed: QLearning(seed),
     "linear_bandit":    lambda seed: LinearFA(seed),
+    # 2026-12-21: representation and reward variants (see TrafficCost)
+    "type_bandit":          lambda seed: TypeBandit(seed),
+    "bay_bandit_shaped":    lambda seed: BayBandit(seed, compact_penalty=SHAPED_PENALTY),
+    "type_bandit_shaped":   lambda seed: TypeBandit(seed, compact_penalty=SHAPED_PENALTY),
+    "rule_bandit_shaped":   lambda seed: QLearning(seed, compact_penalty=SHAPED_PENALTY),
+    "linear_bandit_shaped": lambda seed: LinearFA(seed, compact_penalty=SHAPED_PENALTY),
+    "type_bandit_traffic":  lambda seed: TypeBandit(seed, reward="traffic"),
+    "q_learn_traffic":      lambda seed: TrafficQLearning(seed),
 }
 
 
