@@ -9,7 +9,7 @@ or unlucky seed from deciding what the chart looks like.
   python sweep.py                  the full sweep (30 seeds, proportional)
   python sweep.py --quick          10 seeds, into results/quick/sweeps/
   python sweep.py --from latest    redraw the newest sweep's tables and charts
-  python sweep.py --layouts split --strategies bandit,least_used
+  python sweep.py --layouts split --strategies bay_bandit,least_used
 
 Each run saves its CSV and charts in results/sweeps/[yy.mm.dd - hh.mm.ss]/.
 """

@@ -3,7 +3,7 @@
   python main.py                     the full experiment (100 seeds, all layouts)
   python main.py --quick             10 seeds, split only, into results/quick/
   python main.py --from latest       redraw the newest run's tables and charts
-  python main.py --strategies bandit,q_learn --layouts baseline --seeds 20
+  python main.py --strategies bay_bandit,rule_bandit --layouts baseline --seeds 20
 
 Each run saves its CSVs and charts in results/[yy.mm.dd - hh.mm.ss]/.
 """

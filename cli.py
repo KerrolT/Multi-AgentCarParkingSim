@@ -31,7 +31,8 @@ def parse(description, quick_help, argv=None):
 
 
 def _names(text):
-    return [t.strip() for t in text.split(",") if t.strip()]
+    from strategies import current_name   # old strategy names still accepted
+    return [current_name(t.strip()) for t in text.split(",") if t.strip()]
 
 
 def pick(all_names, wanted, kind, keep=None):

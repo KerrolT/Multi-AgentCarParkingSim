@@ -10,6 +10,8 @@ import subprocess
 from math import fsum
 from statistics import mean, stdev
 
+from strategies import current_name
+
 
 # ---------- saving ----------
 
@@ -72,6 +74,9 @@ def load_rows(path):
                         row[key] = float(value)
                     except ValueError:
                         pass
+            for key in ("strategy", "base"):     # pre-2026-12-21 names
+                if isinstance(row.get(key), str):
+                    row[key] = current_name(row[key])
             rows.append(row)
     return rows
 

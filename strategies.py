@@ -336,10 +336,31 @@ STRATEGIES = {
     "nearest_entrance": lambda seed: NearestEntrance(seed),
     "nearest_exit":     lambda seed: NearestExit(seed),
     "random":           lambda seed: RandomChoice(seed),
-    "own_type_first":   lambda seed: PreferOwnType(NearestEntrance(seed), seed),
+    "own_type_nearest": lambda seed: PreferOwnType(NearestEntrance(seed), seed),
     "least_used":       lambda seed: LeastUsed(seed),
-    "fill_left":        lambda seed: FillFromLeft(seed),
-    "bandit":           lambda seed: BayBandit(seed),
-    "q_learn":          lambda seed: QLearning(seed),
-    "linear_fa":        lambda seed: LinearFA(seed),
+    "leftmost_column":  lambda seed: FillFromLeft(seed),
+    "bay_bandit":       lambda seed: BayBandit(seed),
+    "rule_bandit":      lambda seed: QLearning(seed),
+    "linear_bandit":    lambda seed: LinearFA(seed),
 }
+
+
+# Strategy names before 2026-12-21, mapped to the current ones. Saved
+# results and older notes and issues use the old names; load_rows and
+# --strategies translate them. The renames describe how each strategy works:
+# rule_bandit and linear_bandit have no discount term, so they are
+# contextual bandits, not Q-learning.
+RENAMED = {
+    "own_type_first": "own_type_nearest",
+    "fill_left":      "leftmost_column",
+    "bandit":         "bay_bandit",
+    "q_learn":        "rule_bandit",
+    "linear_fa":      "linear_bandit",
+}
+
+
+def current_name(name):
+    """The current name for a strategy name that may be an old one. Handles
+    warm-up labels such as 'bandit/cold' (strategy/mode)."""
+    base, sep, mode = name.partition("/")
+    return RENAMED.get(base, base) + sep + mode

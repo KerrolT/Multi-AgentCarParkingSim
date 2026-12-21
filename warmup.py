@@ -15,7 +15,7 @@ in _late skip the first WARMUP_STEPS steps, while the empty car park fills.
   python warmup.py --quick         10 seeds, 10 episodes, split only,
                                    into results/quick/warmup/
   python warmup.py --from latest   redraw the newest run's tables and charts
-  python warmup.py --strategies bandit --layouts baseline,split
+  python warmup.py --strategies bay_bandit --layouts baseline,split
 
 Each run saves its CSVs and charts in results/warmup/[yy.mm.dd - hh.mm.ss]/.
 """
