@@ -230,17 +230,28 @@ class LinearFA(Strategy):
     """Linear function approximation over (car, bay) feature vectors.
 
     Features: normalised distance to entrance, distance to exit, type-match
-    flag, row occupancy fraction, global occupancy, normalised column index.
+    flag, row occupancy fraction, global occupancy, normalised column index,
+    and a constant 1.0 (the bias, on by default since 2026-12-20).
     Score = w · features. Gradient update toward observed reward on departure.
+
+    bias: give the model a constant 1.0 feature (an intercept). Without
+    it, type-match (always 1 for every type but compact) stands in for the
+    intercept; with all rewards negative its weight goes negative, and that
+    pushes compact cars into standard bays. The constant is the same for
+    every option, so it never decides a choice by itself: it only gives the
+    average reward somewhere to go other than the real features. Pass
+    bias=False only to reproduce results from before 2026-12-20.
     """
 
     N_FEATURES = 6
 
-    def __init__(self, seed=0, alpha=0.02, epsilon=0.2):
+    def __init__(self, seed=0, alpha=0.02, epsilon=0.2, bias=True):
         super().__init__(seed)
         self.alpha = alpha
         self.epsilon = epsilon
-        self.weights = [0.0] * self.N_FEATURES
+        self.bias = bias
+        self.n_features = self.N_FEATURES + (1 if bias else 0)
+        self.weights = [0.0] * self.n_features
         self.pending = {}     # car_id -> feature vector used at choice time
         self._occ = 0
         self._n_bays = 22
@@ -263,7 +274,7 @@ class LinearFA(Strategy):
             self._row_occ.get(bay.pos[0], 0.0),
             self._occ / self._n_bays if self._n_bays else 0.0,
             bay.pos[1] / (cp.cols - 1) if cp.cols > 1 else 0.0,
-        ]
+        ] + ([1.0] if self.bias else [])
 
     def _score(self, features):
         return sum(w * f for w, f in zip(self.weights, features))
@@ -297,7 +308,7 @@ class LinearFA(Strategy):
         if self.frozen:
             return
         error = -car.search_steps - self._score(feats)
-        for i in range(self.N_FEATURES):
+        for i in range(self.n_features):
             self.weights[i] += self.alpha * error * feats[i]
 
 
