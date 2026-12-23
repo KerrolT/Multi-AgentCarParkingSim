@@ -217,3 +217,69 @@ def plot_learning_curves(curves, metric, title, ylabel, path, baseline,
     fig.savefig(path, dpi=150)
     plt.close(fig)
     return path
+
+
+def plot_headroom(diffs, metric, names, title, path):
+    """Headroom chart: one panel per layout, a group of bars per arrival
+    rate, one bar per strategy: its % difference from the baseline with the
+    95% interval. Solid bars are clear differences (the project's judge);
+    faded bars are not.
+
+    diffs: (metric, layout, rate, name) -> (paired_difference result,
+    baseline mean), as headroom.report builds it.
+    """
+    from experiments import judge
+
+    keys = [k for k in diffs if k[0] == metric]
+    layouts = sorted({k[1] for k in keys})
+    rates = sorted({k[2] for k in keys})
+    cols = min(2, len(layouts))
+    rows_n = (len(layouts) + cols - 1) // cols
+    fig, axes = plt.subplots(rows_n, cols, figsize=(6 * cols, 3.8 * rows_n),
+                             sharey=True, squeeze=False)
+    width = 0.8 / len(names)
+    colours = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+
+    for idx, layout in enumerate(layouts):
+        ax = axes[idx // cols][idx % cols]
+        for i, name in enumerate(names):
+            xs, ys, lo, hi, clear = [], [], [], [], []
+            for j, rate in enumerate(rates):
+                entry = diffs.get((metric, layout, rate, name))
+                if entry is None:
+                    continue
+                d, base = entry
+                scale = 100 / base if base else 0.0
+                y = d["mean_diff"] * scale
+                xs.append(j + (i - (len(names) - 1) / 2) * width)
+                ys.append(y)
+                lo.append(y - d["ci_lo"] * scale)
+                hi.append(d["ci_hi"] * scale - y)
+                clear.append(judge(d) == "clear difference")
+            colour = colours[i % len(colours)]
+            ax.bar(xs, ys, width, yerr=[lo, hi], capsize=2, color=colour)
+            for bar, is_clear in zip(ax.patches[-len(xs):], clear):
+                if not is_clear:
+                    bar.set_alpha(0.35)
+        ax.axhline(0, color="black", linewidth=0.8)
+        ax.set_xticks(range(len(rates)))
+        ax.set_xticklabels([f"rate {r:g}" for r in rates])
+        ax.set_title(layout)
+        ax.grid(axis="y", alpha=0.3)
+    for idx in range(len(layouts), rows_n * cols):
+        axes[idx // cols][idx % cols].axis("off")
+    for r in range(rows_n):
+        axes[r][0].set_ylabel("% vs baseline")
+    # legend swatches drawn separately, so they never copy a faded bar
+    from matplotlib.patches import Patch
+    handles = [Patch(color=colours[i % len(colours)], label=name)
+               for i, name in enumerate(names)]
+    fig.legend(handles=handles, loc="lower center", ncol=len(names),
+               fontsize=8, title="faded = not a clear difference",
+               title_fontsize=8)
+    fig.suptitle(title, fontsize=10)
+    fig.tight_layout(rect=(0, 0.08, 1, 1))
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path

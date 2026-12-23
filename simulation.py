@@ -50,6 +50,7 @@ class Simulation:
         self.arrivals_late = 0
         self.turned_away_late = 0
         self.world = World(max_queue, self.strategy, self.grid)
+        self.world.sim = self     # lets a planner copy the whole simulation
         self.n_bays = len(self.world.car_park.bays)
         self.cars = []
         self.next_id = 0
@@ -60,6 +61,12 @@ class Simulation:
 
     def step(self):
         """Advance the simulation by one time step."""
+        self.arrive()
+        self.advance()
+
+    def arrive(self):
+        """First half of a step: a car may arrive at the gate. The only
+        part of a step that draws from the arrival stream."""
         world = self.world
         world.t = self.t
         late = self.t >= self.late_from
@@ -73,6 +80,11 @@ class Simulation:
             else:
                 self.turned_away_late += late
 
+    def advance(self):
+        """Second half of a step: the strategy, gate and cars act. A copy of
+        the simulation taken in on_step() can be resumed with advance()
+        (the lookahead planner does this)."""
+        world = self.world
         self.strategy.on_step(world)
         world.gate.step(world)
         for car in self.cars:
