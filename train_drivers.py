@@ -8,17 +8,22 @@ averaged, because what varies between pools is how the training went.
   python train_drivers.py                  30 pools, 200 training runs, baseline
   python train_drivers.py --quick          4 pools, 40 training runs
   python train_drivers.py --from latest    redraw the newest run
-  python train_drivers.py --layouts split --pools 8 --episodes 100
+  python train_drivers.py --rewards selfish,shared --pools 8 --episodes 100
 
+Pools differ only in their reward: selfish, shared or impact (see drivers.py).
 Selfish drivers should end up like nearest_entrance: that shows the learner
-works. It is not meant to be a good queue wait.
+works. It is not meant to be a good queue wait. Impact pools replay the
+simulation for every car, so they train many times slower.
+
+A reward "matches the rule" if the whole 95% interval of its queue wait is no
+more than MARGIN% worse than own_type_nearest (fixed before any runs).
 """
 import argparse
 import os
 from statistics import fmean
 
 import cli
-from drivers import DriverPool
+from drivers import REWARDS, DriverPool
 from environment import LAYOUTS
 from experiments import judge
 from metrics import (bootstrap_ci, load_rows, new_run_folder,
@@ -32,18 +37,24 @@ RATE = 0.2
 POOLS = 30
 EPISODES = 200
 TESTS = 10                       # unseen runs each frozen pool is tested on
-RULES = ["nearest_entrance", "own_type_nearest"]
+# random is a control: on baseline it beats nearest_entrance, so a learner has
+# to beat it too before its result counts as something learned
+RULES = ["nearest_entrance", "own_type_nearest", "random"]
 CURVE_BASE = "nearest_entrance"  # also run on the training runs ...
 CURVE_EVERY = 5                  # ... but only every 5th, to save time
 METRICS = ["queue_wait_late", "drive_to_bay_late", "compact_in_s_late"]
+MARGIN = 5
 LABEL = "drivers"
 RUN_CSV, CURVES_CSV = f"*_{LABEL}_*.csv", "*_curves_*.csv"
 
 
 def _run_pool(job):
-    layout, rate, pool_id, episodes = job
+    """One pool with one reward, or (reward "rules") the rules on that pool's
+    runs, so every reward is compared on the same ones."""
+    layout, rate, pool_id, episodes, reward = job
     kw = dict(layout=layout, arrival_rate=rate)
-    pool = DriverPool(pool_id + 10_000)
+    learner = reward != "rules"
+    pool = DriverPool(pool_id + 10_000, reward) if learner else None
     curves = []
 
     def curve(name, episode, r):
@@ -52,25 +63,28 @@ def _run_pool(job):
                        **{m: r[m] for m in METRICS}})
 
     for i, seed in enumerate(training_seeds(pool_id, episodes)):
-        result = run_simulation(None, seed, strategy=pool, **kw)
-        if i % CURVE_EVERY == 0:
-            curve("selfish", i, result)
+        if learner:
+            result = run_simulation(None, seed, strategy=pool, **kw)
+            if i % CURVE_EVERY == 0:
+                curve(reward, i, result)
+        elif i % CURVE_EVERY == 0:
             curve(CURVE_BASE, i,
                   run_simulation(STRATEGIES[CURVE_BASE], seed, **kw))
-    visits = [d.visits for d in pool.drivers]
-    visitors = pool.visitors
-    pool.freeze()
-    pool.choices = pool.nearest = 0
 
     seeds = range(pool_id * TESTS, (pool_id + 1) * TESTS)
-    results = {"selfish": [run_simulation(None, s, strategy=pool, **kw)
-                           for s in seeds]}
-    for name in RULES:
-        results[name] = [run_simulation(STRATEGIES[name], s, **kw)
-                         for s in seeds]
+    if learner:
+        visitors = pool.visitors
+        pool.freeze()
+        visits = [d.visits for d in pool.drivers]
+        pool.choices = pool.nearest = 0
+        results = {reward: [run_simulation(None, s, strategy=pool, **kw)
+                            for s in seeds]}
+    else:
+        results = {name: [run_simulation(STRATEGIES[name], s, **kw)
+                          for s in seeds] for name in RULES}
     rows = []
     for name, rs in results.items():
-        mine = name == "selfish"
+        mine = learner
         rows.append({"layout": layout, "rate": rate, "strategy": name,
                      "seed": pool_id, "episodes": episodes,
                      **{m: fmean(r[m] for r in rs) for m in METRICS},
@@ -96,7 +110,7 @@ def report(rows, curves, out):
                 for m in METRICS))
         for n in learners:
             mine = [r for r in sub if r["strategy"] == n]
-            for rule in RULES:
+            for rule in [r for r in RULES if r in names]:
                 d = paired_difference(sub, "queue_wait_late", layout, rule, n)
                 base = fmean(r["queue_wait_late"] for r in sub
                              if r["strategy"] == rule)
@@ -104,6 +118,13 @@ def report(rows, curves, out):
                 print(f"  {n} vs {rule}: queue wait "
                       f"{100 * d['mean_diff'] / base:+.1f}% "
                       f"[{lo:+.1f}, {hi:+.1f}], p={d['p']:.4f}, {judge(d)}")
+            d = paired_difference(sub, "queue_wait_late", layout,
+                                  "own_type_nearest", n)
+            hi = 100 * d["ci_hi"] / fmean(
+                r["queue_wait_late"] for r in sub
+                if r["strategy"] == "own_type_nearest")
+            print(f"  {n}: {'MATCHES' if hi <= MARGIN else 'does not match'} "
+                  f"the rule (interval must stay below +{MARGIN}%)")
             lo, hi = bootstrap_ci([r["nearest_pct"] for r in mine])
             print(f"  {n}: took a nearest bay in "
                   f"{fmean(r['nearest_pct'] for r in mine):.1f}% of choices "
@@ -151,6 +172,7 @@ def main(argv=None):
     p.add_argument("--from", dest="from_", metavar="FOLDER",
                    help="redraw a saved run: 'latest' or a folder")
     p.add_argument("--layouts", type=cli._names)
+    p.add_argument("--rewards", type=lambda s: s.split(","), default=REWARDS)
     p.add_argument("--rate", type=float, default=RATE)
     p.add_argument("--pools", type=int, metavar="N")
     p.add_argument("--episodes", type=int, metavar="N")
@@ -167,10 +189,14 @@ def main(argv=None):
     layouts = cli.pick(list(LAYOUTS), args.layouts or ["baseline"], "layouts")
     episodes = args.episodes or (40 if args.quick else EPISODES)
     pools = args.pools or (4 if args.quick else POOLS)
-    jobs = [(layout, args.rate, i, episodes) for layout in layouts
-            for i in range(pools)]
+    rewards = cli.pick(REWARDS, args.rewards, "rewards")
+    # slowest first, so no worker is left with a long job at the end
+    jobs = [(layout, args.rate, i, episodes, reward)
+            for reward in [*reversed(rewards), "rules"]
+            for layout in layouts for i in range(pools)]
+    weights = [{"impact": 15, "rules": 0.3}.get(j[-1], 1) for j in jobs]
     rows, curves = [], []
-    for r, c in parallel_map(_run_pool, jobs, LABEL):
+    for r, c in parallel_map(_run_pool, jobs, LABEL, weights):
         rows += r
         curves += c
     out = new_run_folder(parent)

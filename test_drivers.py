@@ -6,7 +6,8 @@ import copy
 import random
 import unittest
 
-from drivers import N_FEATURES, Driver, DriverPool
+from drivers import N_FEATURES, REWARDS, WINDOW, Driver, DriverPool
+from environment import LAYOUTS
 from simulation import Simulation, run_simulation
 from strategies import STRATEGIES
 
@@ -55,8 +56,10 @@ class TestDrivers(unittest.TestCase):
     def test_memory_is_kept_between_runs_and_never_shared(self):
         pool = DriverPool(3)
         run_simulation(None, 1, strategy=pool, **KW)
+        pool.start_episode()            # drivers learn when a run is over
         first = [d.visits for d in pool.drivers]
         run_simulation(None, 2, strategy=pool, **KW)
+        pool.start_episode()
         second = [d.visits for d in pool.drivers]
         self.assertTrue(all(b >= a for a, b in zip(first, second)))
         self.assertGreater(sum(second), sum(first))
@@ -78,12 +81,55 @@ class TestDrivers(unittest.TestCase):
     def test_learning_recovers_a_known_reward(self):
         rng = random.Random(0)
         true = [rng.uniform(-5, 5) for _ in range(N_FEATURES)]
-        d = Driver(0, "compact", 0, ridge=1e-6)
+        d = Driver(0, "compact", ridge=1e-6)
         for _ in range(60):
             x = [rng.random() for _ in range(N_FEATURES)]
             d.learn(x, sum(a * b for a, b in zip(true, x)))
         for a, b in zip(true, d.weights):
             self.assertAlmostEqual(a, b, places=3)
+
+    def test_replay_matches_reality(self):
+        """With no car removed, a replay must give the traffic cost that then
+        really happens, even while drivers are exploring."""
+        class Checker(DriverPool):
+            predicted = None
+
+            def on_step(self, world):
+                super().on_step(world)
+                if not self.replaying and world.gate.candidate is not None:
+                    self.predicted[world.t] = self.replay(world)
+
+        for layout in LAYOUTS:
+            pool = Checker(4)
+            pool.predicted = {}
+            run_simulation(None, 1, strategy=pool, layout=layout,
+                           arrival_rate=0.25, steps=300)
+            checked = 0
+            for t, cost in pool.predicted.items():
+                if t + WINDOW in pool.traffic:
+                    with self.subTest(layout=layout, t=t):
+                        self.assertEqual(cost, pool.window_cost(t))
+                    checked += 1
+            self.assertGreater(checked, 20)
+
+    def test_replays_do_not_disturb_the_run(self):
+        """In a first run nobody has learned yet, so all three kinds of
+        driver must behave the same, replays or not."""
+        results = [run_simulation(None, 3, strategy=DriverPool(5, r), **KW)
+                   for r in REWARDS]
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0], results[2])
+
+    def test_all_rewards_learn_from_the_same_number_of_visits(self):
+        counts = []
+        for r in REWARDS:
+            pool = DriverPool(5, r)
+            run_simulation(None, 3, strategy=pool, **KW)
+            pool.freeze()
+            counts.append([d.visits for d in pool.drivers])
+        self.assertGreater(sum(counts[0]), 50)
+        self.assertEqual(counts[0], counts[1])
+        self.assertEqual(counts[0], counts[2])
 
 
 if __name__ == "__main__":
