@@ -2,7 +2,8 @@ import random
 from statistics import mean
 
 from agents import Car, Gate
-from environment import CarPark, LAYOUTS, CAR_TYPES, CAR_WEIGHTS
+from environment import (ALL_LAYOUTS, CAR_TYPES, CAR_WEIGHTS, PARK_TIME,
+                         CarPark)
 
 # Steps while the empty car park fills up. Metrics ending in _late only
 # count what happens after this, so a run's start-up doesn't blur them.
@@ -36,10 +37,11 @@ class Simulation:
 
     def __init__(self, strategy_factory, seed, layout="baseline",
                  arrival_rate=0.3, max_queue=15, strategy=None,
-                 late_from=WARMUP_STEPS):
+                 late_from=WARMUP_STEPS, park_time=PARK_TIME):
         """strategy: pass an existing strategy object (e.g. one pre-trained
         on earlier runs) instead of building a fresh one from the factory."""
-        self.grid = LAYOUTS[layout] if isinstance(layout, str) else layout
+        self.grid = ALL_LAYOUTS[layout] if isinstance(layout, str) else layout
+        self.park_time = park_time
         self.arrival_rate = arrival_rate
         self.rng = random.Random(seed)                    # arrivals only
         if strategy is None:
@@ -72,7 +74,7 @@ class Simulation:
         late = self.t >= self.late_from
         if self.rng.random() < self.arrival_rate:
             car_type = self.rng.choices(CAR_TYPES, weights=CAR_WEIGHTS)[0]
-            car = Car(self.next_id, car_type, self.rng.randint(20, 100))
+            car = Car(self.next_id, car_type, self.rng.randint(*self.park_time))
             self.next_id += 1
             self.arrivals_late += late
             if world.gate.arrive(car):
@@ -160,15 +162,17 @@ def _pct_standard(kinds):
 
 def run_simulation(strategy_factory, seed, layout="baseline", steps=500,
                    arrival_rate=0.3, max_queue=15, verbose=False,
-                   record_trace=False, strategy=None):
+                   record_trace=False, strategy=None, late_from=WARMUP_STEPS,
+                   park_time=PARK_TIME):
     """Run a whole simulation and return its metrics dictionary.
 
-    layout: a name from LAYOUTS (or a list of strings).
+    layout: a name from ALL_LAYOUTS (or a list of strings).
     record_trace: also return a per-step trace under the key "trace".
     strategy: an existing strategy object to use (e.g. pre-trained).
     """
     sim = Simulation(strategy_factory, seed, layout, arrival_rate, max_queue,
-                     strategy=strategy)
+                     strategy=strategy, late_from=late_from,
+                     park_time=park_time)
     trace = []
     for t in range(steps):
         sim.step()

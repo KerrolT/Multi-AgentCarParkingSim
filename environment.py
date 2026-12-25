@@ -48,6 +48,27 @@ LAYOUTS = {
 }
 LAYOUT = LAYOUTS["baseline"]    # default, kept for older code
 
+# The larger final test: 48 bays, S28 C10 V6 D4. Kept out of LAYOUTS because it
+# has its own settings and the experiments on the four small layouts don't use
+# it. Cars stay longer here: with short stays traffic is the limit, not bays,
+# and then it makes no difference who takes which bay.
+LARGE_LAYOUT = [
+    "##################",
+    "###SSSSSSSCCCVD###",
+    "#................#",
+    "#................#",
+    "E..SSSSSSSCCVVD..#",
+    "#..SSSSSSSCCVVD..X",
+    "#................#",
+    "#................#",
+    "###SSSSSSSCCCVD###",
+    "##################",
+]
+ALL_LAYOUTS = {**LAYOUTS, "large": LARGE_LAYOUT}
+# pass as run_simulation(..., **LARGE)
+LARGE = dict(layout="large", steps=1500, arrival_rate=0.2, max_queue=30,
+             park_time=(60, 300), late_from=450)
+
 DIRS = [(-1, 0), (1, 0), (0, -1), (0, 1)]   # up, down, left, right
 
 # which bay types each car type may use (first = preferred)
@@ -59,6 +80,7 @@ COMPATIBLE = {
 }
 CAR_TYPES = ["standard", "compact", "ev", "disabled"]
 CAR_WEIGHTS = [60, 20, 12, 8]
+PARK_TIME = (20, 100)          # shortest and longest stay, in steps
 
 UNREACHABLE = 10 ** 9
 

@@ -27,13 +27,14 @@ may depend on what everyone else does.
 
   python signal_check.py                 30 seeds, all layouts, rates 0.2/0.25
   python signal_check.py --quick         4 seeds, baseline only, rate 0.2
+  python signal_check.py --large         the larger car park, 30 seeds
   python signal_check.py --from latest   reprint the newest run's tables
 """
 import argparse
 import copy
 
 import cli
-from environment import LAYOUTS
+from environment import LARGE, LAYOUTS
 from metrics import bootstrap_ci, load_rows, new_run_folder, save_rows
 from planner import LookaheadPlanner
 from progress import parallel_map
@@ -45,6 +46,7 @@ BEHAVIOURS = ["own_type_nearest", "nearest_entrance", "random"]
 RATES = [0.2, 0.25]
 SEEDS = 30
 HORIZONS = [30, 60, 120, 200]      # steps of traffic charged to a choice
+LARGE_HORIZONS = [60, 120, 200, 300]    # longer stays, so effects may last
 LABEL = "signal"
 RUN_CSV = f"*_{LABEL}_*.csv"
 BUDGET = 200                       # choices per driver in the planned design
@@ -54,17 +56,31 @@ class Probe(LookaheadPlanner):
     """Follows a base rule exactly, and at each compact car's real choice
     records what each option would have cost."""
 
-    def __init__(self, seed, base):
+    def __init__(self, seed, base, horizons=HORIZONS, late_from=WARMUP_STEPS):
         super().__init__(seed, base=base, oracle=True)
+        self.horizons = horizons
+        self.late_from = late_from
         self.records = []
         self.probed = set()         # cars already recorded (one row each)
+
+    def _decision_possible(self, world):
+        """Copying is slow, so only copy when a compact car is about to be
+        let in: cars choose in the step they enter. (The gate asks itself
+        the same question straight after this.)"""
+        if world.t < self.late_from:
+            return False
+        world.gate.sense(world)
+        car = world.gate.candidate
+        return ((car is not None and car.type == "compact")
+                or any(c.state == "to_bay" and c.bay is None
+                       for c in world.car_park.cars_at.values()))
 
     def choose(self, car, options, cp):
         if self.rolling:
             return super().choose(car, options, cp)
         if (car.type == "compact" and car.id not in self.probed
                 and self._snapshot is not None
-                and self._snapshot.t >= WARMUP_STEPS):
+                and self._snapshot.t >= self.late_from):
             nearest = {}
             for b in sorted(options, key=lambda b: cp.distance(car.pos, b.pos)):
                 nearest.setdefault(b.kind, b)
@@ -83,7 +99,7 @@ class Probe(LookaheadPlanner):
         for name, bay in (("C", nearest["C"]), ("S", nearest["S"]),
                           ("none", None)):
             costs, drive = self.replay(car.id, bay)
-            for h in HORIZONS:
+            for h in self.horizons:
                 row[f"cost_{name}_{h}"] = costs[h - 1]
             if bay is not None:
                 row[f"drive_{name}"] = drive
@@ -109,7 +125,7 @@ class Probe(LookaheadPlanner):
                 del cp.cars_at[car.pos]
         turned, total, costs = gate.turned_away, 0.0, []
         sim.advance()                # finish the current step
-        for step in range(max(HORIZONS)):
+        for step in range(max(self.horizons)):
             if step:
                 sim.step()
             driving = sum(c.state == "to_bay" for c in cp.cars_at.values())
@@ -121,8 +137,14 @@ class Probe(LookaheadPlanner):
 
 def _run_one(job):
     behaviour, layout, rate, seed = job
-    probe = Probe(seed + 10_000, STRATEGIES[behaviour](seed + 10_000))
-    run_simulation(None, seed, layout=layout, arrival_rate=rate, strategy=probe)
+    base = STRATEGIES[behaviour](seed + 10_000)
+    if layout == LARGE["layout"]:
+        probe = Probe(seed + 10_000, base, LARGE_HORIZONS, LARGE["late_from"])
+        kw = {**LARGE, "arrival_rate": rate}
+    else:
+        probe = Probe(seed + 10_000, base)
+        kw = dict(layout=layout, arrival_rate=rate)
+    run_simulation(None, seed, strategy=probe, **kw)
     return [{"layout": layout, "rate": rate, "behaviour": behaviour,
              "seed": seed, **r} for r in probe.records]
 
@@ -180,7 +202,8 @@ def report(rows):
     for rate, layout, behaviour in cells:
         sub = [r for r in rows if (r["rate"], r["layout"], r["behaviour"])
                == (rate, layout, behaviour)]
-        for h in HORIZONS:
+        for h in sorted(int(k.rsplit("_", 1)[1]) for k in sub[0]
+                        if k.startswith("cost_C_")):
             a = analyse(sub, h)
             star = "*" if a["lo"] > 0 or a["hi"] < 0 else " "
             print(f"{rate:4.2f} {layout:18s}{behaviour:18s}{len(sub):5d}{h:6d}"
@@ -213,6 +236,8 @@ def main(argv=None):
     p.add_argument("--layouts", type=cli._names)
     p.add_argument("--rates", type=lambda s: [float(x) for x in s.split(",")])
     p.add_argument("--seeds", type=int, metavar="N")
+    p.add_argument("--large", action="store_true",
+                   help="the larger car park, at its own settings")
     args = p.parse_args(argv)
 
     parent = cli.results_parent("signal", args.quick)
@@ -221,7 +246,10 @@ def main(argv=None):
         report(cli.keep_rows(load_rows(cli.find_csv(folder, RUN_CSV)),
                              layouts=args.layouts))
         return
-    layouts = cli.pick(list(LAYOUTS),
+    if args.large:
+        args.rates = args.rates or [LARGE["arrival_rate"]]
+    layouts = [LARGE["layout"]] if args.large else cli.pick(
+                       list(LAYOUTS),
                        args.layouts or (["baseline"] if args.quick else None),
                        "layouts")
     jobs = [(b, layout, rate, seed) for layout in layouts

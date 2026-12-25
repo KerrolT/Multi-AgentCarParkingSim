@@ -25,7 +25,8 @@ from functools import lru_cache
 
 import numpy as np
 from numba import njit
-from environment import CarPark, LAYOUTS, CAR_TYPES, CAR_WEIGHTS, COMPATIBLE
+from environment import (ALL_LAYOUTS, CAR_TYPES, CAR_WEIGHTS, COMPATIBLE,
+                         PARK_TIME, CarPark)
 from strategies import TURNED_AWAY_COST
 from drivers import N_FEATURES, POOL_SIZE, REWARDS, WINDOW
 from simulation import WARMUP_STEPS
@@ -483,7 +484,7 @@ def _mean(v):
 @lru_cache(maxsize=None)
 def _map(layout):
     """Everything about a layout that never changes, as arrays."""
-    cp = CarPark(LAYOUTS[layout])
+    cp = CarPark(ALL_LAYOUTS[layout])
     n = cp.rows * cp.cols
     if cp.cols > 62:
         raise ValueError("first_step() packs a row into one 64-bit number")
@@ -515,7 +516,7 @@ def _map(layout):
 
 
 @lru_cache(maxsize=4)
-def _arrivals(seed, steps, rate):
+def _arrivals(seed, steps, rate, park_time):
     """Every arrival of a run: (car id or -1 per step, types, park times)."""
     rng = random.Random(seed)
     arr = np.full(steps, -1)
@@ -525,7 +526,7 @@ def _arrivals(seed, steps, rate):
             arr[t] = len(types)
             types.append(CAR_TYPES.index(
                 rng.choices(CAR_TYPES, weights=CAR_WEIGHTS)[0]))
-            stay.append(rng.randint(20, 100))
+            stay.append(rng.randint(*park_time))
     return arr, np.array(types, np.int64), np.array(stay, np.int64)
 
 
@@ -582,9 +583,10 @@ NOBODY = (np.zeros((1, 9)), np.zeros(1, np.int64)), np.zeros((1, 9, 9))
 
 
 def run_rule(name, seed, layout="baseline", steps=500, arrival_rate=0.3,
-             max_queue=15):
+             max_queue=15, late_from=WARMUP_STEPS, park_time=PARK_TIME):
     """run_simulation(STRATEGIES[name], seed, ...) for a rule in RULES."""
-    m, plan = _map(layout), _arrivals(seed, steps, arrival_rate)
+    m = _map(layout)
+    plan = _arrivals(seed, steps, arrival_rate, park_time)
     n = len(plan[1])
     words = np.zeros((1, 1), np.uint32)
     if name == "random":                    # its own stream, one draw per car
@@ -594,7 +596,7 @@ def run_rule(name, seed, layout="baseline", steps=500, arrival_rate=0.3,
     run(steps, st, st, m, (words, words, np.zeros((4, 1), np.int64),
                            np.zeros(4, np.int64)),
         *NOBODY, plan, max_queue, RULES[name], 0, *_scratch(n, m, steps, 1))
-    return _result(st, plan, m, steps, WARMUP_STEPS)
+    return _result(st, plan, m, steps, late_from)
 
 
 def _result(st, plan, m, steps, late_from):
@@ -661,9 +663,10 @@ class FastPool:
         run when it ended.)"""
         self.frozen = True
 
-    def run(self, seed, steps=500, arrival_rate=0.3, max_queue=15):
+    def run(self, seed, steps=500, arrival_rate=0.3, max_queue=15,
+            late_from=WARMUP_STEPS, park_time=PARK_TIME):
         self.episode += 1
-        plan = _arrivals(seed, steps, arrival_rate)
+        plan = _arrivals(seed, steps, arrival_rate, park_time)
         n = len(plan[1])
         st = _state(n, self.map, len(self.visits))
         alt = _state(n, self.map, len(self.visits))
@@ -676,4 +679,4 @@ class FastPool:
         self.visitors += int(s[VISITORS])
         self.choices += int(s[CHOICES])
         self.nearest += int(s[NEAREST])
-        return _result(st, plan, self.map, steps, WARMUP_STEPS)
+        return _result(st, plan, self.map, steps, late_from)
