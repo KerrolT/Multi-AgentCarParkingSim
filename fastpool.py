@@ -9,13 +9,20 @@ Where the speed comes from:
   cars are rows in a table, not objects, so copying the simulation for a
   replay copies a few small arrays;
   replays are skipped for cars let in during the last WINDOW steps, because
-  drivers never learn from those.
+  drivers never learn from those;
+  routes are looked up when the usual shortest route is clear of cars. The
+  search would return that same route: it always picks the first shortest one
+  in DIRS order, and blocking other cells can't put a new one ahead of it;
+  pools that differ only in their reward share their random draws, which are
+  the same for all of them.
 
 Python's own random streams are kept: arrivals are drawn before the run, and
 each car's stream is handed over as raw 32-bit words. Sums are added up the
 way Python's sum() does it, since plain addition differs in the last digit.
 """
 import random
+from functools import lru_cache
+
 import numpy as np
 from numba import njit
 from environment import CarPark, LAYOUTS, CAR_TYPES, CAR_WEIGHTS, COMPATIBLE
@@ -24,15 +31,26 @@ from drivers import N_FEATURES, POOL_SIZE, REWARDS, WINDOW
 from simulation import WARMUP_STEPS
 
 QUEUED, TO_BAY, PARKED, TO_EXIT, EXITING, GONE = range(6)
-# rows of the per-car table
+# columns of the per-car table
 TYPE, LEFT, STATE, POS, BAY, DRIVER, SEARCH, BLOCKED, ARRIVED, ADMIT, PARKT, KIND = range(12)
 # scalars
-NCARS, NQ, NX, NGONE, TURNED, QSEEN, VISITORS, CHOICES, NEAREST, TOTBLOCK, OCC, QTOT, QMAX = range(13)
+NCARS, NQ, NX, NGONE, TURNED, QSEEN, VISITORS, CHOICES, NEAREST, TOTBLOCK, OCC, QTOT, QMAX, PARKED_NOW, DRIVING, DRAWN, FREE = range(17)
+N_SCALARS = FREE + 4            # FREE + kind: free bays of that kind
 KINDS = "SCVD"
+# who chooses the bays: drivers (learning or frozen) or a rule
+LEARNING, FROZEN, NEAREST_ENTRANCE, OWN_TYPE, RANDOM = range(5)
+RULES = {"nearest_entrance": NEAREST_ENTRANCE, "own_type_nearest": OWN_TYPE,
+         "random": RANDOM}
 WHO_WORDS, PICK_WORDS = 192, 32
 
+# _nrt=False: no reference counting. Numba otherwise updates a counter for
+# every array passed to a function, which cost more than the simulation did.
+# The price is that compiled code can't create arrays, so run() is given all
+# its scratch space.
+compiled = njit(cache=True, _nrt=False)
 
-@njit(cache=True)
+
+@compiled
 def below(words, i, n):
     """random._randbelow(n) on a stream of 32-bit words -> (value, next i)."""
     k = 0
@@ -46,7 +64,7 @@ def below(words, i, n):
     raise RuntimeError("ran out of random words")
 
 
-@njit(cache=True)
+@compiled
 def dot(a, b):
     """sum(x*y ...) exactly as Python 3.12+ does it (compensated)."""
     hi, lo = 0.0 + a[0] * b[0], 0.0
@@ -61,93 +79,136 @@ def dot(a, b):
     return hi + lo if lo != 0.0 and np.isfinite(lo) else hi
 
 
-@njit(cache=True)
-def first_step(start, goal, at, road, nbr, seen, first, fifo, stamp):
-    """First cell of the BFS route, or -1. Same tie-breaks as find_path."""
-    if start == goal:
+@compiled
+def first_step(start, goal, usual, at, nbr, row, bit, open_, flood):
+    """First cell of the route find_path would pick, or -1 if there is none.
+
+    usual[cell]: next cell towards goal when no car is in the way. open_ has
+    one number per row of the map, with a bit set for each road cell that is
+    free of cars, so a whole row is searched at once.
+
+    The search spreads out from the goal until it reaches start. The first
+    neighbour of start (in DIRS order) that was one step nearer is where
+    find_path would go too: it picks the first shortest route in that order.
+    """
+    if start == goal or usual[start] < 0:
         return -1
-    seen[start] = stamp
-    fifo[0] = start
-    head, tail = 0, 1
-    while head < tail:
-        cur = fifo[head]
-        head += 1
-        for k in range(4):
-            nxt = nbr[cur, k]
-            if nxt < 0 or seen[nxt] == stamp:
-                continue
-            f = nxt if cur == start else first[cur]
-            if nxt == goal:
-                return f
-            if not road[nxt] or at[nxt] >= 0:
-                continue
-            seen[nxt] = stamp
-            first[nxt] = f
-            fifo[tail] = nxt
-            tail += 1
+    cur = usual[start]
+    while cur != goal and at[cur] < 0:
+        cur = usual[cur]
+    if cur == goal:
+        return usual[start]
+
+    now, new, left = flood[0], flood[1], flood[2]   # left: cells not reached
+    rows = len(open_)
+    for k in range(rows):
+        now[k] = 0
+        left[k] = open_[k]
+    sr, sb = row[start], bit[start]
+    left[sr] |= sb
+    now[row[goal]] = bit[goal]
+    left[row[goal]] &= ~bit[goal]
+    while True:
+        some = 0
+        for k in range(rows):
+            x = (now[k] << 1) | (now[k] >> 1)
+            if k > 0:
+                x |= now[k - 1]
+            if k < rows - 1:
+                x |= now[k + 1]
+            x &= left[k]
+            new[k] = x
+            some |= x
+        if some == 0:
+            return -1
+        if new[sr] & sb:
+            for k in range(4):
+                c = nbr[start, k]
+                if c >= 0 and now[row[c]] & bit[c]:
+                    return c
+        for k in range(rows):
+            left[k] &= ~new[k]
+        now, new = new, now
+
+
+@compiled
+def who_drives(ty, words, here, by_type, n, perm):
+    """DriverPool.driver_of: the first driver of a shuffled list who isn't
+    here, or -1. Shuffles only as far as needed."""
+    q, i = below(words, 0, n)
+    if not here[by_type[ty, q]]:
+        return by_type[ty, q]
+    for j in range(n):
+        perm[j] = by_type[ty, j]
+    i = 0
+    for j in range(n):
+        q, i = below(words, i, n - j)
+        d = perm[q]
+        perm[q] = perm[n - j - 1]
+        if not here[d]:
+            return d
     return -1
 
 
-@njit(cache=True)
-def choose(c, st, m, r, L, frozen, xs, out_x, record):
-    C, cars, queue, exitq, gone, at, occ, res, here, s = st
-    road, nbr, bay_cell, bay_kind, dist, entrance, exit_, compat, reach = m
+@compiled
+def choose(c, st, m, r, L, mode, tmp, out_x, record):
+    C, cars, queue, exitq, gone, at, occ, res, here, open_, s = st
+    road, nbr, bay_cell, bay_kind, dist, entrance, exit_, compat, reach, usual, row, bit = m
     who, pick, by_type, ntype = r
     W, visits_n = L
-    ty = C[TYPE, c]
-    # who drives it
-    n = ntype[ty]
-    perm = by_type[ty].copy()
-    i, d = 0, -1
-    for j in range(n):
-        q, i = below(who[c], i, n - j)
-        cand = perm[q]
-        perm[q] = perm[n - j - 1]
-        if not here[cand]:
-            d = cand
-            break
-    C[DRIVER, c] = d
-    if d < 0:
-        s[VISITORS] += 1
-    else:
-        here[d] = 1
-    # options and features
+    xs, opts, ties = tmp[0], tmp[1], tmp[2]
+    ty = C[c, TYPE]
     nopt = 0
-    fs = fc = 0
-    opts = np.empty(len(bay_cell), np.int64)
     for b in range(len(bay_cell)):
-        if occ[b] < 0 and res[b] < 0:
-            k = bay_kind[b]
-            fs += k == 0
-            fc += k == 1
-            if compat[ty, k]:
-                opts[nopt] = b
-                nopt += 1
+        if occ[b] < 0 and res[b] < 0 and compat[ty, bay_kind[b]]:
+            opts[nopt] = b
+            nopt += 1
     if nopt == 0:
         raise RuntimeError("no options")
+    away = dist[C[c, POS]]
+
+    if mode == RANDOM:                      # one stream for the whole run
+        q, s[DRAWN] = below(pick[0], s[DRAWN], nopt)
+        return opts[q]
+    if mode == NEAREST_ENTRANCE or mode == OWN_TYPE:
+        best = -1
+        own = mode == OWN_TYPE and s[FREE + ty] > 0     # types and kinds match
+        for o in range(nopt):
+            b = opts[o]
+            if (not own or bay_kind[b] == ty) and (
+                    best < 0 or away[b] < away[best]):
+                best = b
+        return best
+
+    d = (who_drives(ty, who[c], here, by_type, ntype[ty], tmp[4])
+         if ntype[ty] else -1)
+    C[c, DRIVER] = d
     if d < 0:
+        s[VISITORS] += 1
         q, _ = below(pick[c], 0, nopt)
         return opts[q]
-    a0, a1, a2 = s[QSEEN] / 15, fs / 10, fc / 10
+    here[d] = 1
+    a0, a1, a2 = s[QSEEN] / 15, s[FREE] / 10, s[FREE + 1] / 10
     for o in range(nopt):
         b = opts[o]
         cc = 1.0 if bay_kind[b] == 1 else 0.0
         x = xs[o]
         x[0] = 1.0
-        x[1] = dist[C[POS, c], b] / reach
+        x[1] = away[b] / reach
         x[2] = cc
         x[3], x[4], x[5] = a0, a1, a2
         x[6], x[7], x[8] = cc * a0, cc * a1, cc * a2
     i = 0
     got = -1
-    if not frozen:
-        u = ((np.int64(pick[c, 0]) >> 5) * 67108864.0 + (np.int64(pick[c, 1]) >> 6)) * (1.0 / 9007199254740992.0)
+    if mode == LEARNING:
+        # random.random() from two words
+        u = ((np.int64(pick[c, 0]) >> 5) * 67108864.0
+             + (np.int64(pick[c, 1]) >> 6)) * (1.0 / 9007199254740992.0)
         i = 2
         if u < 0.3 / (1 + visits_n[d] / 50):
             got, i = below(pick[c], i, nopt)
     if got < 0:
         best = -np.inf
-        ties = np.empty(nopt, np.int64)
         nt = 0
         for o in range(nopt):
             v = dot(W[d], xs[o])
@@ -159,7 +220,8 @@ def choose(c, st, m, r, L, frozen, xs, out_x, record):
         q, i = below(pick[c], i, nt)
         got = ties[q]
     if record:
-        out_x[c] = xs[got]
+        for f in range(9):
+            out_x[c, f] = xs[got, f]
         lo = hi = xs[0, 1]
         for o in range(nopt):
             lo = min(lo, xs[o, 1])
@@ -170,57 +232,55 @@ def choose(c, st, m, r, L, frozen, xs, out_x, record):
     return opts[got]
 
 
-@njit(cache=True)
-def arrive(t, st, arr, max_queue):
-    C, cars, queue, exitq, gone, at, occ, res, here, s = st
+@compiled
+def arrive(t, st, plan, max_queue):
+    C, cars, queue, exitq, gone, at, occ, res, here, open_, s = st
+    arr, types, stay = plan
     c = arr[t]
-    if c >= 0:
-        if s[NQ] >= max_queue:
-            s[TURNED] += 1
-        else:
-            C[STATE, c] = QUEUED
-            C[ARRIVED, c] = t
-            cars[s[NCARS]] = c
-            s[NCARS] += 1
-            queue[s[NQ]] = c
-            s[NQ] += 1
+    if c < 0:
+        return
+    if s[NQ] >= max_queue:
+        s[TURNED] += 1
+        return
+    C[c, TYPE], C[c, LEFT] = types[c], stay[c]
+    C[c, STATE] = QUEUED
+    C[c, BAY] = C[c, DRIVER] = -1
+    C[c, SEARCH] = C[c, BLOCKED] = 0
+    C[c, ARRIVED] = t
+    cars[s[NCARS]] = c
+    s[NCARS] += 1
+    queue[s[NQ]] = c
+    s[NQ] += 1
 
 
-@njit(cache=True)
+@compiled
 def observe(st):
     """DriverPool.on_step: returns the step's traffic."""
-    C, cars, queue, exitq, gone, at, occ, res, here, s = st
+    C, cars, queue, exitq, gone, at, occ, res, here, open_, s = st
     s[QSEEN] = s[NQ]
     for i in range(s[NGONE]):
-        d = C[DRIVER, gone[i]]
+        d = C[gone[i], DRIVER]
         if d >= 0:
             here[d] = 0
     s[NGONE] = 0
-    n = s[NQ]
-    for i in range(s[NCARS]):
-        n += C[STATE, cars[i]] == TO_BAY
-    return n
+    return s[NQ] + s[DRIVING]
 
 
-@njit(cache=True)
+@compiled
 def candidate(st, m):
-    C, cars, queue, exitq, gone, at, occ, res, here, s = st
-    road, nbr, bay_cell, bay_kind, dist, entrance, exit_, compat, reach = m
-    if at[entrance] >= 0 or s[NQ] == 0:
+    C, cars, queue, exitq, gone, at, occ, res, here, open_, s = st
+    entrance, compat = m[5], m[7]
+    if at[entrance] >= 0:
         return -1
-    free = np.zeros(4, np.bool_)
-    for b in range(len(bay_cell)):
-        if occ[b] < 0 and res[b] < 0:
-            free[bay_kind[b]] = True
     for i in range(s[NQ]):
-        ty = C[TYPE, queue[i]]
+        ty = C[queue[i], TYPE]
         for k in range(4):
-            if free[k] and compat[ty, k]:
+            if s[FREE + k] > 0 and compat[ty, k]:
                 return queue[i]
     return -1
 
 
-@njit(cache=True)
+@compiled
 def drop(a, n, v):
     j = 0
     for i in range(n):
@@ -230,158 +290,169 @@ def drop(a, n, v):
     return j
 
 
-@njit(cache=True)
-def act(t, cand, st, m, r, L, frozen, xs, out_x, record, seen, first, fifo, stamp):
+@compiled
+def act(t, cand, st, m, r, L, mode, tmp, out_x, record):
     """Gate, then every car."""
-    C, cars, queue, exitq, gone, at, occ, res, here, s = st
-    road, nbr, bay_cell, bay_kind, dist, entrance, exit_, compat, reach = m
+    C, cars, queue, exitq, gone, at, occ, res, here, open_, s = st
+    road, nbr, bay_cell, bay_kind, dist, entrance, exit_, compat, reach, usual, row, bit = m
     release = s[NX] > 0
     if cand >= 0:
         s[NQ] = drop(queue, s[NQ], cand)
-        C[POS, cand] = entrance
+        C[cand, POS] = entrance
         at[entrance] = cand
-        C[STATE, cand] = TO_BAY
-        C[ADMIT, cand] = t
+        open_[row[entrance]] &= ~bit[entrance]
+        C[cand, STATE] = TO_BAY
+        C[cand, ADMIT] = t
+        s[DRIVING] += 1
     if release:
         c = exitq[0]
         s[NX] -= 1
         for i in range(s[NX]):
             exitq[i] = exitq[i + 1]
-        at[C[POS, c]] = -1
-        C[STATE, c] = GONE
+        p = C[c, POS]
+        at[p] = -1
+        open_[row[p]] |= bit[p]
+        C[c, STATE] = GONE
         gone[s[NGONE]] = c
         s[NGONE] += 1
     alive = 0
     for i in range(s[NCARS]):
         c = cars[i]
-        state = C[STATE, c]
+        car = C[c]
+        state = car[STATE]
         if state == GONE:
-            s[TOTBLOCK] += C[BLOCKED, c] + 1     # a leaving car counts one more
+            s[TOTBLOCK] += car[BLOCKED] + 1     # a leaving car counts one more
             continue
         cars[alive] = c
         alive += 1
+        if state == PARKED:
+            if car[LEFT] <= 0:
+                car[STATE] = TO_EXIT
+            else:
+                car[LEFT] -= 1
+            continue
         if state == QUEUED or state == EXITING:
             continue
-        if state == PARKED:
-            if C[LEFT, c] <= 0:
-                C[STATE, c] = TO_EXIT
-            else:
-                C[LEFT, c] -= 1
-            continue
-        pos = C[POS, c]
+        pos = car[POS]
         if state == TO_BAY:
-            C[SEARCH, c] += 1
-            if C[BAY, c] < 0:
-                b = choose(c, st, m, r, L, frozen, xs, out_x, record)
+            car[SEARCH] += 1
+            if car[BAY] < 0:
+                b = choose(c, st, m, r, L, mode, tmp, out_x, record)
                 res[b] = c
-                C[BAY, c] = b
-            goal = bay_cell[C[BAY, c]]
+                car[BAY] = b
+                s[FREE + bay_kind[b]] -= 1
+            goal, way = bay_cell[car[BAY]], usual[car[BAY]]
         else:
-            goal = exit_
-        stamp += 1
-        nxt = first_step(pos, goal, at, road, nbr, seen, first, fifo, stamp)
+            goal, way = exit_, usual[len(bay_cell)]
+        nxt = first_step(pos, goal, way, at, nbr, row, bit, open_, tmp[3])
         if nxt < 0 or at[nxt] >= 0:
-            C[BLOCKED, c] += 1
+            car[BLOCKED] += 1
             continue
         if at[pos] == c:
             at[pos] = -1
-        if state == TO_EXIT and C[BAY, c] >= 0:
-            occ[C[BAY, c]] = -1
-            C[BAY, c] = -1
-        C[POS, c] = nxt
+            open_[row[pos]] |= bit[pos]
+        if state == TO_EXIT and car[BAY] >= 0:
+            b = car[BAY]
+            occ[b] = -1
+            car[BAY] = -1
+            s[FREE + bay_kind[b]] += 1
+            s[PARKED_NOW] -= 1
+        car[POS] = nxt
         if road[nxt]:
             at[nxt] = c
+            open_[row[nxt]] &= ~bit[nxt]
         if nxt == goal:
             if state == TO_BAY:
-                b = C[BAY, c]
+                b = car[BAY]
                 res[b] = -1
                 occ[b] = c
-                C[STATE, c] = PARKED
-                C[PARKT, c] = t
-                C[KIND, c] = bay_kind[b]
+                car[STATE] = PARKED
+                car[PARKT] = t
+                car[KIND] = bay_kind[b]
+                s[PARKED_NOW] += 1
+                s[DRIVING] -= 1
             else:
-                C[STATE, c] = EXITING
+                car[STATE] = EXITING
                 exitq[s[NX]] = c
                 s[NX] += 1
     s[NCARS] = alive
-    return stamp
 
 
-@njit(cache=True)
-def copy_state(a, b, ncars_ever):
-    for f in range(9):                      # later rows are never read back
-        for c in range(ncars_ever):
-            b[0][f, c] = a[0][f, c]
-    s = a[9]
-    b[1][:s[NCARS]] = a[1][:s[NCARS]]
-    b[2][:s[NQ]] = a[2][:s[NQ]]
-    b[3][:s[NX]] = a[3][:s[NX]]
-    b[4][:s[NGONE]] = a[4][:s[NGONE]]
-    b[5][:] = a[5]
-    b[6][:] = a[6]
-    b[7][:] = a[7]
-    b[8][:] = a[8]
-    b[9][:] = s
+@compiled
+def copy_array(a, b):
+    for i in range(len(a)):
+        b[i] = a[i]
 
 
-@njit(cache=True)
-def run(steps, st, alt, m, r, L, P, arr, max_queue, frozen, reward):
-    C, cars, queue, exitq, gone, at, occ, res, here, s = st
-    n = C.shape[1]
+@compiled
+def copy_state(a, b):
+    """Copies a run into b's arrays. Only cars that are here need copying:
+    arrive() fills in the row of any car that comes later."""
+    s = a[10]
+    for i in range(s[NCARS]):               # includes any car just gone
+        c = a[1][i]
+        b[1][i] = c
+        for f in range(BLOCKED + 1):        # later columns are only logs
+            b[0][c, f] = a[0][c, f]
+    for i in range(s[NQ]):
+        b[2][i] = a[2][i]
+    for i in range(s[NX]):
+        b[3][i] = a[3][i]
+    for i in range(s[NGONE]):
+        b[4][i] = a[4][i]
+    copy_array(a[5], b[5])
+    copy_array(a[6], b[6])
+    copy_array(a[7], b[7])
+    copy_array(a[8], b[8])
+    copy_array(a[9], b[9])
+    copy_array(s, b[10])
+
+
+@compiled
+def run(steps, st, alt, m, r, L, P, plan, max_queue, mode, reward, tmp, logs):
+    C, cars, queue, exitq, gone, at, occ, res, here, open_, s = st
     W, visits_n = L
-    xs = np.zeros((len(m[2]), 9))
-    out_x = np.zeros((n, 9))
-    dummy = np.zeros((1, 9))
-    ncell = len(at)
-    seen = np.zeros(ncell, np.int64)
-    first = np.zeros(ncell, np.int64)
-    fifo = np.zeros(ncell, np.int64)
-    traffic = np.zeros(steps, np.int64)
-    turned = np.zeros(steps, np.int64)
-    without = np.zeros(n, np.int64)
-    order = np.empty(n, np.int64)
+    out_x, traffic, turned, without, order, px = logs
     nv = 0
-    stamp = 0
     for t in range(steps):
-        arrive(t, st, arr, max_queue)
+        arrive(t, st, plan, max_queue)
         traffic[t] = observe(st)
         turned[t] = s[TURNED]
         cand = candidate(st, m)
-        if cand >= 0 and not frozen:
+        # visits too late to see the full window are never learned from
+        if cand >= 0 and mode == LEARNING and t + WINDOW < steps:
             order[nv] = cand
             nv += 1
-            if reward == 2 and t + WINDOW < steps:      # else never learned from
-                copy_state(st, alt, n)
-                a = alt[9]
+            if reward == 2:
+                copy_state(st, alt)
+                a = alt[10]
                 a[NCARS] = drop(alt[1], a[NCARS], cand)
                 a[NQ] = drop(alt[2], a[NQ], cand)
                 cost = 0
-                for u in range(t, t + WINDOW + 1):
-                    if u > t:
-                        arrive(u, alt, arr, max_queue)
-                    now = observe(alt)
-                    if u > t:
-                        cost += now
-                    if u < t + WINDOW:
-                        stamp = act(u, candidate(alt, m), alt, m, r, L, False, xs,
-                                    dummy, False, seen, first, fifo, stamp)
+                observe(alt)        # the queue is one car shorter now
+                act(t, candidate(alt, m), alt, m, r, L, mode, tmp,
+                            out_x, False)
+                for u in range(t + 1, t + WINDOW):
+                    arrive(u, alt, plan, max_queue)
+                    cost += observe(alt)
+                    act(u, candidate(alt, m), alt, m, r, L, mode, tmp,
+                                out_x, False)
+                arrive(t + WINDOW, alt, plan, max_queue)
+                cost += observe(alt)
                 without[cand] = cost + TURNED_AWAY_COST * (a[TURNED] - turned[t])
-        stamp = act(t, cand, st, m, r, L, frozen, xs, out_x, True, seen, first, fifo, stamp)
-        for b in range(len(occ)):
-            s[OCC] += occ[b] >= 0
+        act(t, cand, st, m, r, L, mode, tmp, out_x, True)
+        s[OCC] += s[PARKED_NOW]
         s[QTOT] += s[NQ]
         s[QMAX] = max(s[QMAX], s[NQ])
-    if frozen:
-        return
-    px = np.empty(9)
+
     for v in range(nv):
         c = order[v]
-        d = C[DRIVER, c]
-        t = C[ADMIT, c]
-        if d < 0 or t + WINDOW >= steps:
+        d = C[c, DRIVER]
+        t = C[c, ADMIT]
+        if d < 0:
             continue
         if reward == 0:
-            rew = -C[SEARCH, c]
+            rew = -C[c, SEARCH]
         else:
             cost = TURNED_AWAY_COST * (turned[t + WINDOW] - turned[t])
             for u in range(t + 1, t + WINDOW + 1):
@@ -409,21 +480,174 @@ def _mean(v):
     return s // n if s % n == 0 else s / n
 
 
+@lru_cache(maxsize=None)
+def _map(layout):
+    """Everything about a layout that never changes, as arrays."""
+    cp = CarPark(LAYOUTS[layout])
+    n = cp.rows * cp.cols
+    if cp.cols > 62:
+        raise ValueError("first_step() packs a row into one 64-bit number")
+
+    def cell(pos):
+        return pos[0] * cp.cols + pos[1]
+
+    road, nbr = np.zeros(n, np.bool_), np.full((n, 4), -1)
+    for p in cp.road:
+        road[cell(p)] = True
+    for p, qs in cp.neighbours.items():
+        nbr[cell(p), :len(qs)] = [cell(q) for q in qs]
+    bays = list(cp.bays.values())
+    goals = [b.pos for b in bays] + [cp.exit]
+    dist = np.zeros((n, len(bays)), np.int64)     # cars only choose at the
+    for j, b in enumerate(bays):                  # entrance
+        dist[cell(cp.entrance), j] = cp.distance(cp.entrance, b.pos)
+    usual = np.full((len(goals), n), -1)
+    for g, goal in enumerate(goals):
+        for p in [*cp.road, *cp.bays]:
+            path = cp.find_path(p, goal, frozenset())
+            if path:
+                usual[g, cell(p)] = cell(path[0])
+    compat = np.array([[k in COMPATIBLE[t] for k in KINDS] for t in CAR_TYPES])
+    return (road, nbr, np.array([cell(p) for p in goals[:-1]]),
+            np.array([KINDS.index(b.kind) for b in bays]), dist,
+            cell(cp.entrance), cell(cp.exit), compat, cp.rows + cp.cols, usual,
+            np.arange(n) // cp.cols, 1 << (np.arange(n) % cp.cols))
+
+
+@lru_cache(maxsize=4)
+def _arrivals(seed, steps, rate):
+    """Every arrival of a run: (car id or -1 per step, types, park times)."""
+    rng = random.Random(seed)
+    arr = np.full(steps, -1)
+    types, stay = [], []
+    for t in range(steps):
+        if rng.random() < rate:
+            arr[t] = len(types)
+            types.append(CAR_TYPES.index(
+                rng.choices(CAR_TYPES, weights=CAR_WEIGHTS)[0]))
+            stay.append(rng.randint(20, 100))
+    return arr, np.array(types, np.int64), np.array(stay, np.int64)
+
+
+def _words(rng, n):
+    """The next n 32-bit words of a random stream."""
+    return rng.getrandbits(32 * n).to_bytes(4 * n, "little")
+
+
+@lru_cache(maxsize=4)
+def _draws(pool_seed, episode, n):
+    """What random.Random(f"{seed}/{episode}/{car}/{what}") gives each car."""
+    who, pick = bytearray(), bytearray()
+    rng, start = random.Random(0), f"{pool_seed}/{episode}/"
+    for c in range(n):
+        rng.seed(f"{start}{c}/who")
+        who += _words(rng, WHO_WORDS)
+        rng.seed(f"{start}{c}/pick")
+        pick += _words(rng, PICK_WORDS)
+    return (np.frombuffer(who, np.uint32).reshape(n, WHO_WORDS),
+            np.frombuffer(pick, np.uint32).reshape(n, PICK_WORDS))
+
+
+def _state(n, m, n_drivers):
+    kinds, row, bit = m[3], m[10], m[11]
+
+    def empty(k):
+        return np.full(k, -1, np.int32)
+    s = np.zeros(N_SCALARS, np.int64)
+    for k in range(4):
+        s[FREE + k] = (kinds == k).sum()
+    open_ = np.zeros(row.max() + 1, np.int64)
+    np.bitwise_or.at(open_, row[m[0]], bit[m[0]])
+    return (np.full((n, 12), -1, np.int32), empty(n + 1), empty(n + 1),
+            empty(n + 1), empty(n + 1), empty(len(row)), empty(len(kinds)),
+            empty(len(kinds)), np.zeros(n_drivers, np.int8), open_, s)
+
+
+def _scratch(n, m, steps, n_drivers):
+    """Working space for run(): (tmp, logs)."""
+    nbays, rows = len(m[3]), m[10].max() + 1
+
+    def ints(k):
+        return np.zeros(k, np.int64)
+    # features, options, ties, route search, shuffled drivers
+    tmp = (np.zeros((nbays, 9)), ints(nbays), ints(nbays),
+           np.zeros((3, rows), np.int64), ints(n_drivers))
+    # per car: features of its choice; per step: traffic, turned away;
+    # per car: cost without it, order let in; and one for learning
+    return tmp, (np.zeros((n, 9)), ints(steps), ints(steps), ints(n), ints(n),
+                 np.zeros(9))
+
+
+NOBODY = (np.zeros((1, 9)), np.zeros(1, np.int64)), np.zeros((1, 9, 9))
+
+
+def run_rule(name, seed, layout="baseline", steps=500, arrival_rate=0.3,
+             max_queue=15):
+    """run_simulation(STRATEGIES[name], seed, ...) for a rule in RULES."""
+    m, plan = _map(layout), _arrivals(seed, steps, arrival_rate)
+    n = len(plan[1])
+    words = np.zeros((1, 1), np.uint32)
+    if name == "random":                    # its own stream, one draw per car
+        words = np.frombuffer(_words(random.Random(seed + 10_000), 40 * n + 40),
+                              np.uint32).reshape(1, -1)
+    st = _state(n, m, 1)
+    run(steps, st, st, m, (words, words, np.zeros((4, 1), np.int64),
+                           np.zeros(4, np.int64)),
+        *NOBODY, plan, max_queue, RULES[name], 0, *_scratch(n, m, steps, 1))
+    return _result(st, plan, m, steps, WARMUP_STEPS)
+
+
+def _result(st, plan, m, steps, late_from):
+    """Simulation.result()"""
+    C, s, arr, types = st[0].T.astype(np.int64), st[10], plan[0], plan[1]
+    arrivals, turned = len(types), int(s[TURNED])
+    wait = C[ADMIT] - C[ARRIVED]
+    admitted, parked = C[ADMIT] >= 0, C[PARKT] >= 0
+    late_parked = C[PARKT] >= late_from
+    late = arr[late_from:]
+    late = late[late >= 0]
+    turned_late = int((C[ARRIVED][late] < 0).sum())
+    out = {
+        "arrivals": arrivals,
+        "admitted": int(admitted.sum()),
+        "turned_away": turned,
+        "turned_away_pct": 100 * turned / arrivals if arrivals else 0,
+        "queue_wait": _mean(wait[admitted]),
+        "drive_to_bay": (int(C[SEARCH][parked].sum()) / int(parked.sum())
+                         if parked.any() else 0),
+        "blocked_steps": int(s[TOTBLOCK]),
+        "occupancy": int(s[OCC]) / (steps * len(m[2])),
+        "mean_queue_len": int(s[QTOT]) / steps,
+        "max_queue_len": int(s[QMAX]),
+    }
+    for i, t in enumerate(CAR_TYPES):
+        out[f"wait_{t}"] = _mean(wait[admitted & (types == i)])
+    out["queue_wait_late"] = _mean(wait[C[ADMIT] >= late_from])
+    out["drive_to_bay_late"] = _mean(C[SEARCH][late_parked])
+    out["turned_away_late"] = turned_late
+    out["turned_away_pct_late"] = (100 * turned_late / len(late)
+                                   if len(late) else 0)
+    for key, some in (("compact_in_s", parked), ("compact_in_s_late", late_parked)):
+        kinds = C[KIND][some & (types == 1)]
+        out[key] = 100 * int((kinds == 0).sum()) / len(kinds) if len(kinds) else 0
+    return out
+
+
 class FastPool:
     """Use like a DriverPool, but it plays its own runs: pool.run(seed) gives
     what run_simulation(None, seed, strategy=pool) would. One pool, one layout."""
 
-    def __init__(self, seed=0, reward="selfish", size=POOL_SIZE, layout="baseline"):
+    def __init__(self, seed=0, reward="selfish", size=POOL_SIZE,
+                 layout="baseline"):
         self.seed, self.reward = seed, REWARDS.index(reward)
+        self.map = _map(layout)
         total = sum(CAR_WEIGHTS)
-        counts = [round(size * w / total) for w in CAR_WEIGHTS]
-        n = sum(counts)
-        self.ntype = np.array(counts)
-        self.by_type = np.zeros((4, max(counts)), np.int64)
-        k = 0
-        for i, c in enumerate(counts):
-            self.by_type[i, :c] = range(k, k + c)
-            k += c
+        self.ntype = np.array([round(size * w / total) for w in CAR_WEIGHTS])
+        n = int(self.ntype.sum())
+        self.by_type = np.zeros((4, self.ntype.max()), np.int64)
+        for i, k in enumerate(self.ntype):
+            start = self.ntype[:i].sum()
+            self.by_type[i, :k] = np.arange(start, start + k)
         self.W = np.zeros((n, N_FEATURES))
         self.P = np.zeros((n, N_FEATURES, N_FEATURES))
         for i in range(N_FEATURES):
@@ -431,97 +655,25 @@ class FastPool:
         self.visits = np.zeros(n, np.int64)
         self.frozen, self.episode = False, 0
         self.visitors = self.choices = self.nearest = 0
-        cp = CarPark(LAYOUTS[layout])
-        cell = lambda p: p[0] * cp.cols + p[1]
-        N = cp.rows * cp.cols
-        road, nbr = np.zeros(N, np.bool_), np.full((N, 4), -1)
-        for p in cp.road:
-            road[cell(p)] = True
-        for p, qs in cp.neighbours.items():
-            nbr[cell(p), :len(qs)] = [cell(q) for q in qs]
-        bays = list(cp.bays.values())
-        dist = np.zeros((N, len(bays)), np.int64)
-        for j, b in enumerate(bays):
-            dist[cell(cp.entrance), j] = cp.distance(cp.entrance, b.pos)
-        compat = np.array([[k in COMPATIBLE[t] for k in KINDS] for t in CAR_TYPES])
-        self.m = (road, nbr, np.array([cell(b.pos) for b in bays]),
-                  np.array([KINDS.index(b.kind) for b in bays]), dist,
-                  cell(cp.entrance), cell(cp.exit), compat, cp.rows + cp.cols)
 
     def freeze(self):
         """Stop exploring and learning. (Drivers already learned from the last
         run when it ended.)"""
         self.frozen = True
 
-    def _state(self, n, stay, types):
-        N, B = len(self.m[0]), len(self.m[2])
-        C = np.full((12, n), -1, np.int64)
-        C[TYPE], C[LEFT] = types, stay
-        C[SEARCH] = C[BLOCKED] = 0
-        e = lambda k: np.full(k, -1, np.int64)
-        return (C, e(n + 1), e(n + 1), e(n + 1), e(n + 1), e(N), e(B), e(B),
-                np.zeros(len(self.visits), np.int64), np.zeros(13, np.int64))
-
-    def run(self, seed, steps=500, arrival_rate=0.3, max_queue=15,
-            late_from=WARMUP_STEPS):
+    def run(self, seed, steps=500, arrival_rate=0.3, max_queue=15):
         self.episode += 1
-        rng = random.Random(seed)
-        horizon = steps + WINDOW + 1
-        arr = np.full(horizon, -1)
-        types, stay = [], []
-        idx = {t: i for i, t in enumerate(CAR_TYPES)}
-        in_run = 0
-        for t in range(horizon):
-            if rng.random() < arrival_rate:
-                arr[t] = len(types)
-                types.append(idx[rng.choices(CAR_TYPES, weights=CAR_WEIGHTS)[0]])
-                stay.append(rng.randint(20, 100))
-            if t == steps - 1:
-                in_run = len(types)
-        n = len(types)
-        # random.Random(f"{seed}/{episode}/{car}/{what}") as raw 32-bit words
-        who, pick = bytearray(), bytearray()
-        g, pre = random.Random(0), f"{self.seed}/{self.episode}/"
-        for c in range(n):
-            g.seed(f"{pre}{c}/who")
-            who += g.getrandbits(32 * WHO_WORDS).to_bytes(4 * WHO_WORDS, "little")
-            g.seed(f"{pre}{c}/pick")
-            pick += g.getrandbits(32 * PICK_WORDS).to_bytes(4 * PICK_WORDS, "little")
-        r = (np.frombuffer(who, np.uint32).reshape(n, -1),
-             np.frombuffer(pick, np.uint32).reshape(n, -1), self.by_type, self.ntype)
-        st, alt = self._state(n, stay, types), self._state(n, stay, types)
-        run(steps, st, alt, self.m, r, (self.W, self.visits), self.P, arr,
-            max_queue, self.frozen, self.reward)
-        C, s = st[0], st[9]
+        plan = _arrivals(seed, steps, arrival_rate)
+        n = len(plan[1])
+        st = _state(n, self.map, len(self.visits))
+        alt = _state(n, self.map, len(self.visits))
+        run(steps, st, alt, self.map,
+            (*_draws(self.seed, self.episode, n), self.by_type, self.ntype),
+            (self.W, self.visits), self.P, plan, max_queue,
+            FROZEN if self.frozen else LEARNING, self.reward,
+            *_scratch(n, self.map, steps, len(self.visits)))
+        s = st[10]
         self.visitors += int(s[VISITORS])
         self.choices += int(s[CHOICES])
         self.nearest += int(s[NEAREST])
-        return self._result(C[:, :in_run], s, arr, steps, late_from, in_run)
-
-    def _result(self, C, s, arr, steps, late_from, arrivals):
-        adm = C[ADMIT] >= 0
-        wait = C[ADMIT] - C[ARRIVED]
-        parked = C[PARKT] >= 0
-        late_a, late_p = C[ADMIT] >= late_from, C[PARKT] >= late_from
-        turned = int(s[TURNED])
-        late_arr = arr[late_from:steps]
-        late_ids = late_arr[late_arr >= 0]
-        tl = int((C[ARRIVED][late_ids] < 0).sum())
-        np_, search = int(parked.sum()), int(C[SEARCH][parked].sum())
-        out = {"arrivals": arrivals, "admitted": int(adm.sum()), "turned_away": turned,
-               "turned_away_pct": 100 * turned / arrivals if arrivals else 0,
-               "queue_wait": _mean(wait[adm]), "drive_to_bay": search / np_ if np_ else 0,
-               "blocked_steps": int(s[TOTBLOCK]),
-               "occupancy": int(s[OCC]) / (steps * len(self.m[2])),
-               "mean_queue_len": int(s[QTOT]) / steps, "max_queue_len": int(s[QMAX])}
-        for i, t in enumerate(CAR_TYPES):
-            out[f"wait_{t}"] = _mean(wait[adm & (C[TYPE] == i)])
-        out["queue_wait_late"] = _mean(wait[late_a])
-        out["drive_to_bay_late"] = _mean(C[SEARCH][late_p])
-        out["turned_away_late"] = tl
-        out["turned_away_pct_late"] = 100 * tl / len(late_ids) if len(late_ids) else 0
-        comp = C[TYPE] == 1
-        for key, mask in (("compact_in_s", parked & comp), ("compact_in_s_late", late_p & comp)):
-            k = int(mask.sum())
-            out[key] = 100 * int((C[KIND][mask] == 0).sum()) / k if k else 0
-        return out
+        return _result(st, plan, self.map, steps, WARMUP_STEPS)

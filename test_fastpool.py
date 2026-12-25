@@ -1,5 +1,5 @@
 """FastPool must give exactly what DriverPool gives: every metric of every run,
-and everything the drivers learned.
+and everything the drivers learned. The compiled rules must match too.
 
   python -m unittest test_fastpool      (the first run also compiles, ~20 s)
 """
@@ -7,12 +7,13 @@ import unittest
 
 from drivers import REWARDS, DriverPool
 from environment import LAYOUTS
-from fastpool import FastPool
+from fastpool import RULES, FastPool, run_rule
 from simulation import run_simulation
+from strategies import STRATEGIES
 
 
 class TestFastPool(unittest.TestCase):
-    def check(self, layout, reward, rate, size, train=3, test=2):
+    def check(self, layout, reward, rate, size, train=4, test=2):
         slow = DriverPool(10_001, reward, size)
         fast = FastPool(10_001, reward, size, layout)
         for i in range(train + test):
@@ -45,6 +46,16 @@ class TestFastPool(unittest.TestCase):
             with self.subTest(reward=reward):
                 slow = self.check("proportional", reward, rate=0.4, size=30)
                 self.assertGreater(slow.visitors, 0)
+
+    def test_rules(self):
+        for layout in LAYOUTS:
+            for name in RULES:
+                for rate in (0.2, 0.4):
+                    with self.subTest(layout=layout, name=name, rate=rate):
+                        self.assertEqual(
+                            run_simulation(STRATEGIES[name], 3, layout=layout,
+                                           arrival_rate=rate),
+                            run_rule(name, 3, layout, arrival_rate=rate))
 
 
 if __name__ == "__main__":

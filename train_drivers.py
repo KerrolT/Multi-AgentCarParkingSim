@@ -13,8 +13,8 @@ averaged, because what varies between pools is how the training went.
 Pools differ only in their reward: selfish, shared or impact (see drivers.py).
 Selfish drivers should end up like nearest_entrance: that shows the learner
 works. It is not meant to be a good queue wait. Impact pools replay the
-simulation for every car, so they train several times slower. Pools run on
-FastPool, the compiled twin of DriverPool (needs numba).
+simulation for every car. Everything runs on fastpool.py, the compiled twin of
+DriverPool and the rules (needs numba).
 
 A reward "matches the rule" if the whole 95% interval of its queue wait is no
 more than MARGIN% worse than own_type_nearest (fixed before any runs).
@@ -27,12 +27,10 @@ import cli
 from drivers import REWARDS
 from environment import LAYOUTS
 from experiments import judge
-from fastpool import FastPool
+from fastpool import FastPool, run_rule
 from metrics import (bootstrap_ci, load_rows, new_run_folder,
                      paired_difference, save_rows)
 from progress import parallel_map
-from simulation import run_simulation
-from strategies import STRATEGIES
 from training import training_seeds
 
 RATE = 0.2
@@ -51,51 +49,53 @@ RUN_CSV, CURVES_CSV = f"*_{LABEL}_*.csv", "*_curves_*.csv"
 
 
 def _run_pool(job):
-    """One pool with one reward, or (reward "rules") the rules on that pool's
-    runs, so every reward is compared on the same ones."""
-    layout, rate, pool_id, episodes, reward = job
-    kw = dict(layout=layout, arrival_rate=rate)
-    learner = reward != "rules"
-    pool = (FastPool(pool_id + 10_000, reward, layout=layout) if learner
-            else None)
-    curves = []
+    """One pool id: a pool per reward, and the rules, all on the same runs.
+    The pools go through training together because their random draws are the
+    same, so FastPool only has to make them once."""
+    layout, rate, pool_id, episodes, rewards = job
+    kw = dict(arrival_rate=rate)
+    pools = {r: FastPool(pool_id + 10_000, r, layout=layout) for r in rewards}
+    curves = {name: [] for name in [*rewards, CURVE_BASE]}
 
     def curve(name, episode, r):
-        curves.append({"layout": layout, "strategy": name,
-                       "test_seed": pool_id, "episode": episode,
-                       **{m: r[m] for m in METRICS}})
+        curves[name].append({"layout": layout, "strategy": name,
+                             "test_seed": pool_id, "episode": episode,
+                             **{m: r[m] for m in METRICS}})
 
     for i, seed in enumerate(training_seeds(pool_id, episodes)):
-        if learner:
-            result = pool.run(seed, arrival_rate=rate)
+        for reward, pool in pools.items():
+            result = pool.run(seed, **kw)
             if i % CURVE_EVERY == 0:
                 curve(reward, i, result)
-        elif i % CURVE_EVERY == 0:
-            curve(CURVE_BASE, i,
-                  run_simulation(STRATEGIES[CURVE_BASE], seed, **kw))
+        if i % CURVE_EVERY == 0:
+            curve(CURVE_BASE, i, run_rule(CURVE_BASE, seed, layout, **kw))
 
-    seeds = range(pool_id * TESTS, (pool_id + 1) * TESTS)
-    if learner:
-        visitors = pool.visitors
+    info = {}
+    for reward, pool in pools.items():
         pool.freeze()
         visits = pool.visits.tolist()
+        info[reward] = {"min_visits": min(visits),
+                        "mean_visits": fmean(visits),
+                        "visitors": pool.visitors}
         pool.choices = pool.nearest = 0
-        results = {reward: [pool.run(s, arrival_rate=rate) for s in seeds]}
-    else:
-        results = {name: [run_simulation(STRATEGIES[name], s, **kw)
-                          for s in seeds] for name in RULES}
+    results = {name: [] for name in [*rewards, *RULES]}
+    for s in range(pool_id * TESTS, (pool_id + 1) * TESTS):
+        for reward, pool in pools.items():
+            results[reward].append(pool.run(s, **kw))
+        for name in RULES:
+            results[name].append(run_rule(name, s, layout, **kw))
     rows = []
     for name, rs in results.items():
-        mine = learner
+        pool = pools.get(name)
+        extra = info.get(name, dict.fromkeys(
+            ("min_visits", "mean_visits", "visitors"), -1))
         rows.append({"layout": layout, "rate": rate, "strategy": name,
                      "seed": pool_id, "episodes": episodes,
                      **{m: fmean(r[m] for r in rs) for m in METRICS},
                      "nearest_pct": (100 * pool.nearest / max(pool.choices, 1)
-                                     if mine else -1),
-                     "min_visits": min(visits) if mine else -1,
-                     "mean_visits": fmean(visits) if mine else -1,
-                     "visitors": visitors if mine else -1})
-    return rows, curves
+                                     if pool else -1),
+                     **extra})
+    return rows, [c for name in curves for c in curves[name]]
 
 
 def report(rows, curves, out):
@@ -192,16 +192,18 @@ def main(argv=None):
     episodes = args.episodes or (40 if args.quick else EPISODES)
     pools = args.pools or (4 if args.quick else POOLS)
     rewards = cli.pick(REWARDS, args.rewards, "rewards")
-    # slowest first, so no worker is left with a long job at the end
-    jobs = [(layout, args.rate, i, episodes, reward)
-            for reward in [*reversed(rewards), "rules"]
+    rewards = rewards[::-1]             # own impact first in the tables
+    jobs = [(layout, args.rate, i, episodes, rewards)
             for layout in layouts for i in range(pools)]
-    weights = [{"impact": 4, "rules": 4}.get(j[-1], 1) for j in jobs]
     FastPool().run(0)       # compile once here, not once in every worker
     rows, curves = [], []
-    for r, c in parallel_map(_run_pool, jobs, LABEL, weights):
+    for r, c in parallel_map(_run_pool, jobs, LABEL):
         rows += r
         curves += c
+    # the CSVs list one reward at a time, then the rules
+    rank = {name: i for i, name in enumerate(rewards)}
+    for table in (rows, curves):
+        table.sort(key=lambda r: rank.get(r["strategy"], len(rank)))
     out = new_run_folder(parent)
     print("Saved", save_rows(rows, LABEL, out))
     print("Saved", save_rows(curves, LABEL + "_curves", out))
