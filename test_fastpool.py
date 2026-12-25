@@ -5,7 +5,7 @@ and everything the drivers learned. The compiled rules must match too.
 """
 import unittest
 
-from drivers import REWARDS, DriverPool
+from drivers import LARGE_POOL, REWARDS, DriverPool
 from environment import LARGE, LAYOUTS
 from fastpool import RULES, FastPool, run_rule
 from simulation import run_simulation
@@ -63,8 +63,8 @@ class TestFastPool(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(run_simulation(STRATEGIES[name], 3, **LARGE),
                                  run_rule(name, 3, **LARGE))
-        slow, fast = (DriverPool(1, "impact"),
-                      FastPool(1, "impact", layout="large"))
+        slow, fast = (DriverPool(1, "impact", **LARGE_POOL),
+                      FastPool(1, "impact", layout="large", **LARGE_POOL))
         kw = {k: v for k, v in LARGE.items() if k != "layout"}
         for seed in (0, 1):
             self.assertEqual(run_simulation(None, seed, strategy=slow, **LARGE),

@@ -40,6 +40,10 @@ from strategies import Strategy, TURNED_AWAY_COST
 POOL_SIZE = 100
 N_FEATURES = 9
 WINDOW = 60                 # steps of traffic charged to a choice (signal check)
+SCALES = (15, 10)           # queue and free-bay counts are divided by these
+# For the larger car park. The signal check there showed that 60 steps is too
+# short: cars stay longer, so the harm of a choice takes longer to appear.
+LARGE_POOL = dict(window=200, scales=(30, 20))
 REWARDS = ["selfish", "shared", "impact"]
 
 
@@ -94,12 +98,15 @@ class Driver:
 class DriverPool(Strategy):
     learns = True
 
-    def __init__(self, seed=0, reward="selfish", size=POOL_SIZE):
+    def __init__(self, seed=0, reward="selfish", size=POOL_SIZE,
+                 window=WINDOW, scales=SCALES):
         super().__init__(seed)
         if reward not in REWARDS:
             raise ValueError(f"unknown reward: {reward}")
         self.seed = seed
         self.reward = reward
+        self.window = window
+        self.scales = scales
         self.drivers = []
         total = sum(CAR_WEIGHTS)
         for car_type, weight in zip(CAR_TYPES, CAR_WEIGHTS):
@@ -177,7 +184,9 @@ class DriverPool(Strategy):
             if b.kind in free and b.is_free():
                 free[b.kind] += 1
         # scaled to roughly 0-1, so the ridge penalty treats them alike
-        state = [self._queue / 15, free["S"] / 10, free["C"] / 10]
+        per_queue, per_free = self.scales
+        state = [self._queue / per_queue, free["S"] / per_free,
+                 free["C"] / per_free]
         reach = cp.rows + cp.cols
         out = []
         for b in options:
@@ -224,14 +233,15 @@ class DriverPool(Strategy):
             sim.cars.remove(car)
             sim.world.gate.entry_queue.remove(car)
         sim.advance()                   # finish the current step
-        for _ in range(WINDOW):
+        for _ in range(self.window):
             sim.step()
         return me.window_cost(world.t)
 
     def window_cost(self, t):
-        """Traffic cost of the WINDOW steps after step t."""
-        return (sum(self.traffic[s] for s in range(t + 1, t + WINDOW + 1))
-                + TURNED_AWAY_COST * (self.turned_away[t + WINDOW]
+        """Traffic cost of the window (in steps) after step t."""
+        end = t + self.window
+        return (sum(self.traffic[s] for s in range(t + 1, end + 1))
+                + TURNED_AWAY_COST * (self.turned_away[end]
                                       - self.turned_away[t]))
 
     # ---------- learning ----------
@@ -249,5 +259,5 @@ class DriverPool(Strategy):
             # every reward skips cars let in too late to see the full window,
             # so all three kinds of driver learn from equally many visits
             if (visit["driver"] is not None
-                    and visit["t"] + WINDOW in self.traffic):
+                    and visit["t"] + self.window in self.traffic):
                 visit["driver"].learn(visit["x"], self._reward(visit))

@@ -7,6 +7,7 @@ averaged, because what varies between pools is how the training went.
 
   python train_drivers.py                  30 pools, 200 training runs, baseline
   python train_drivers.py --quick          4 pools, 40 training runs
+  python train_drivers.py --large          the larger car park, 1000 training runs
   python train_drivers.py --from latest    redraw the newest run
   python train_drivers.py --rewards selfish,shared --pools 8 --episodes 100
 
@@ -24,8 +25,8 @@ import os
 from statistics import fmean
 
 import cli
-from drivers import REWARDS
-from environment import LAYOUTS
+from drivers import LARGE_POOL, REWARDS
+from environment import LARGE, LAYOUTS
 from experiments import judge
 from fastpool import FastPool, run_rule
 from metrics import (bootstrap_ci, load_rows, new_run_folder,
@@ -36,7 +37,9 @@ from training import training_seeds
 RATE = 0.2
 POOLS = 30
 EPISODES = 200
+LARGE_EPISODES = 1000            # its signal is weaker (see signal_check.py)
 TESTS = 10                       # unseen runs each frozen pool is tested on
+LARGE_TESTS_FROM = 10_000        # seeds never used while choosing its settings
 # random is a control: on baseline it beats nearest_entrance, so a learner has
 # to beat it too before its result counts as something learned
 RULES = ["nearest_entrance", "own_type_nearest", "random"]
@@ -53,8 +56,13 @@ def _run_pool(job):
     The pools go through training together because their random draws are the
     same, so FastPool only has to make them once."""
     layout, rate, pool_id, episodes, rewards = job
-    kw = dict(arrival_rate=rate)
-    pools = {r: FastPool(pool_id + 10_000, r, layout=layout) for r in rewards}
+    kw, settings, first = dict(arrival_rate=rate), {}, 0
+    if layout == LARGE["layout"]:
+        kw = {**LARGE, **kw}
+        del kw["layout"]
+        settings, first = LARGE_POOL, LARGE_TESTS_FROM
+    pools = {r: FastPool(pool_id + 10_000, r, layout=layout, **settings)
+             for r in rewards}
     curves = {name: [] for name in [*rewards, CURVE_BASE]}
 
     def curve(name, episode, r):
@@ -79,7 +87,7 @@ def _run_pool(job):
                         "visitors": pool.visitors}
         pool.choices = pool.nearest = 0
     results = {name: [] for name in [*rewards, *RULES]}
-    for s in range(pool_id * TESTS, (pool_id + 1) * TESTS):
+    for s in range(first + pool_id * TESTS, first + (pool_id + 1) * TESTS):
         for reward, pool in pools.items():
             results[reward].append(pool.run(s, **kw))
         for name in RULES:
@@ -174,6 +182,8 @@ def main(argv=None):
     p.add_argument("--from", dest="from_", metavar="FOLDER",
                    help="redraw a saved run: 'latest' or a folder")
     p.add_argument("--layouts", type=cli._names)
+    p.add_argument("--large", action="store_true",
+                   help="the larger car park, at its own settings")
     p.add_argument("--rewards", type=lambda s: s.split(","), default=REWARDS)
     p.add_argument("--rate", type=float, default=RATE)
     p.add_argument("--pools", type=int, metavar="N")
@@ -188,8 +198,12 @@ def main(argv=None):
              cli.find_csv(run, CURVES_CSV)))
         report(rows, curves, cli.chart_folder(run, bool(args.layouts)))
         return
-    layouts = cli.pick(list(LAYOUTS), args.layouts or ["baseline"], "layouts")
-    episodes = args.episodes or (40 if args.quick else EPISODES)
+    layouts = ([LARGE["layout"]] if args.large else
+               cli.pick(list(LAYOUTS), args.layouts or ["baseline"], "layouts"))
+    episodes = args.episodes or (
+        40 if args.quick else LARGE_EPISODES if args.large else EPISODES)
+    if episodes > 1000:
+        p.error("at most 1000 training runs: pools' training seeds are 1000 apart")
     pools = args.pools or (4 if args.quick else POOLS)
     rewards = cli.pick(REWARDS, args.rewards, "rewards")
     rewards = rewards[::-1]             # own impact first in the tables

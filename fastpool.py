@@ -8,7 +8,7 @@ that. Change a rule there and it must change here too, or that test fails.
 Where the speed comes from:
   cars are rows in a table, not objects, so copying the simulation for a
   replay copies a few small arrays;
-  replays are skipped for cars let in during the last WINDOW steps, because
+  replays are skipped for cars let in during the last window steps, because
   drivers never learn from those;
   routes are looked up when the usual shortest route is clear of cars. The
   search would return that same route: it always picks the first shortest one
@@ -28,7 +28,7 @@ from numba import njit
 from environment import (ALL_LAYOUTS, CAR_TYPES, CAR_WEIGHTS, COMPATIBLE,
                          PARK_TIME, CarPark)
 from strategies import TURNED_AWAY_COST
-from drivers import N_FEATURES, POOL_SIZE, REWARDS, WINDOW
+from drivers import N_FEATURES, POOL_SIZE, REWARDS, SCALES, WINDOW
 from simulation import WARMUP_STEPS
 
 QUEUED, TO_BAY, PARKED, TO_EXIT, EXITING, GONE = range(6)
@@ -152,7 +152,7 @@ def who_drives(ty, words, here, by_type, n, perm):
 
 
 @compiled
-def choose(c, st, m, r, L, mode, tmp, out_x, record):
+def choose(c, st, m, r, L, mode, scales, tmp, out_x, record):
     C, cars, queue, exitq, gone, at, occ, res, here, open_, s = st
     road, nbr, bay_cell, bay_kind, dist, entrance, exit_, compat, reach, usual, row, bit = m
     who, pick, by_type, ntype = r
@@ -189,7 +189,8 @@ def choose(c, st, m, r, L, mode, tmp, out_x, record):
         q, _ = below(pick[c], 0, nopt)
         return opts[q]
     here[d] = 1
-    a0, a1, a2 = s[QSEEN] / 15, s[FREE] / 10, s[FREE + 1] / 10
+    a0 = s[QSEEN] / scales[0]
+    a1, a2 = s[FREE] / scales[1], s[FREE + 1] / scales[1]
     for o in range(nopt):
         b = opts[o]
         cc = 1.0 if bay_kind[b] == 1 else 0.0
@@ -292,7 +293,7 @@ def drop(a, n, v):
 
 
 @compiled
-def act(t, cand, st, m, r, L, mode, tmp, out_x, record):
+def act(t, cand, st, m, r, L, mode, scales, tmp, out_x, record):
     """Gate, then every car."""
     C, cars, queue, exitq, gone, at, occ, res, here, open_, s = st
     road, nbr, bay_cell, bay_kind, dist, entrance, exit_, compat, reach, usual, row, bit = m
@@ -338,7 +339,7 @@ def act(t, cand, st, m, r, L, mode, tmp, out_x, record):
         if state == TO_BAY:
             car[SEARCH] += 1
             if car[BAY] < 0:
-                b = choose(c, st, m, r, L, mode, tmp, out_x, record)
+                b = choose(c, st, m, r, L, mode, scales, tmp, out_x, record)
                 res[b] = c
                 car[BAY] = b
                 s[FREE + bay_kind[b]] -= 1
@@ -410,7 +411,8 @@ def copy_state(a, b):
 
 
 @compiled
-def run(steps, st, alt, m, r, L, P, plan, max_queue, mode, reward, tmp, logs):
+def run(steps, st, alt, m, r, L, P, plan, max_queue, mode, reward, window,
+        scales, tmp, logs):
     C, cars, queue, exitq, gone, at, occ, res, here, open_, s = st
     W, visits_n = L
     out_x, traffic, turned, without, order, px = logs
@@ -421,7 +423,7 @@ def run(steps, st, alt, m, r, L, P, plan, max_queue, mode, reward, tmp, logs):
         turned[t] = s[TURNED]
         cand = candidate(st, m)
         # visits too late to see the full window are never learned from
-        if cand >= 0 and mode == LEARNING and t + WINDOW < steps:
+        if cand >= 0 and mode == LEARNING and t + window < steps:
             order[nv] = cand
             nv += 1
             if reward == 2:
@@ -431,17 +433,17 @@ def run(steps, st, alt, m, r, L, P, plan, max_queue, mode, reward, tmp, logs):
                 a[NQ] = drop(alt[2], a[NQ], cand)
                 cost = 0
                 observe(alt)        # the queue is one car shorter now
-                act(t, candidate(alt, m), alt, m, r, L, mode, tmp,
+                act(t, candidate(alt, m), alt, m, r, L, mode, scales, tmp,
                             out_x, False)
-                for u in range(t + 1, t + WINDOW):
+                for u in range(t + 1, t + window):
                     arrive(u, alt, plan, max_queue)
                     cost += observe(alt)
-                    act(u, candidate(alt, m), alt, m, r, L, mode, tmp,
+                    act(u, candidate(alt, m), alt, m, r, L, mode, scales, tmp,
                                 out_x, False)
-                arrive(t + WINDOW, alt, plan, max_queue)
+                arrive(t + window, alt, plan, max_queue)
                 cost += observe(alt)
                 without[cand] = cost + TURNED_AWAY_COST * (a[TURNED] - turned[t])
-        act(t, cand, st, m, r, L, mode, tmp, out_x, True)
+        act(t, cand, st, m, r, L, mode, scales, tmp, out_x, True)
         s[OCC] += s[PARKED_NOW]
         s[QTOT] += s[NQ]
         s[QMAX] = max(s[QMAX], s[NQ])
@@ -455,8 +457,8 @@ def run(steps, st, alt, m, r, L, P, plan, max_queue, mode, reward, tmp, logs):
         if reward == 0:
             rew = -C[c, SEARCH]
         else:
-            cost = TURNED_AWAY_COST * (turned[t + WINDOW] - turned[t])
-            for u in range(t + 1, t + WINDOW + 1):
+            cost = TURNED_AWAY_COST * (turned[t + window] - turned[t])
+            for u in range(t + 1, t + window + 1):
                 cost += traffic[u]
             rew = -(cost - without[c]) if reward == 2 else -cost
         x = out_x[c]
@@ -595,7 +597,8 @@ def run_rule(name, seed, layout="baseline", steps=500, arrival_rate=0.3,
     st = _state(n, m, 1)
     run(steps, st, st, m, (words, words, np.zeros((4, 1), np.int64),
                            np.zeros(4, np.int64)),
-        *NOBODY, plan, max_queue, RULES[name], 0, *_scratch(n, m, steps, 1))
+        *NOBODY, plan, max_queue, RULES[name], 0, WINDOW, SCALES,
+        *_scratch(n, m, steps, 1))
     return _result(st, plan, m, steps, late_from)
 
 
@@ -640,9 +643,10 @@ class FastPool:
     what run_simulation(None, seed, strategy=pool) would. One pool, one layout."""
 
     def __init__(self, seed=0, reward="selfish", size=POOL_SIZE,
-                 layout="baseline"):
+                 layout="baseline", window=WINDOW, scales=SCALES):
         self.seed, self.reward = seed, REWARDS.index(reward)
         self.map = _map(layout)
+        self.window, self.scales = window, scales
         total = sum(CAR_WEIGHTS)
         self.ntype = np.array([round(size * w / total) for w in CAR_WEIGHTS])
         n = int(self.ntype.sum())
@@ -674,6 +678,7 @@ class FastPool:
             (*_draws(self.seed, self.episode, n), self.by_type, self.ntype),
             (self.W, self.visits), self.P, plan, max_queue,
             FROZEN if self.frozen else LEARNING, self.reward,
+            self.window, self.scales,
             *_scratch(n, self.map, steps, len(self.visits)))
         s = st[10]
         self.visitors += int(s[VISITORS])
