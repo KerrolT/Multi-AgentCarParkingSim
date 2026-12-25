@@ -8,6 +8,7 @@ averaged, because what varies between pools is how the training went.
   python train_drivers.py                  30 pools, 200 training runs, baseline
   python train_drivers.py --quick          4 pools, 40 training runs
   python train_drivers.py --large          the larger car park, 1000 training runs
+  python train_drivers.py --large --stay 45-225    shorter stays (sensitivity)
   python train_drivers.py --from latest    redraw the newest run
   python train_drivers.py --rewards selfish,shared --pools 8 --episodes 100
 
@@ -26,7 +27,7 @@ from statistics import fmean
 
 import cli
 from drivers import LARGE_POOL, REWARDS
-from environment import LARGE, LAYOUTS
+from environment import LARGE, LAYOUTS, PARK_TIME
 from experiments import judge
 from fastpool import FastPool, run_rule
 from metrics import (bootstrap_ci, load_rows, new_run_folder,
@@ -55,12 +56,13 @@ def _run_pool(job):
     """One pool id: a pool per reward, and the rules, all on the same runs.
     The pools go through training together because their random draws are the
     same, so FastPool only has to make them once."""
-    layout, rate, pool_id, episodes, rewards = job
+    layout, rate, stay, pool_id, episodes, rewards = job
     kw, settings, first = dict(arrival_rate=rate), {}, 0
     if layout == LARGE["layout"]:
         kw = {**LARGE, **kw}
         del kw["layout"]
         settings, first = LARGE_POOL, LARGE_TESTS_FROM
+    kw["park_time"] = stay
     pools = {r: FastPool(pool_id + 10_000, r, layout=layout, **settings)
              for r in rewards}
     curves = {name: [] for name in [*rewards, CURVE_BASE]}
@@ -97,7 +99,8 @@ def _run_pool(job):
         pool = pools.get(name)
         extra = info.get(name, dict.fromkeys(
             ("min_visits", "mean_visits", "visitors"), -1))
-        rows.append({"layout": layout, "rate": rate, "strategy": name,
+        rows.append({"layout": layout, "rate": rate,
+                     "stay": "{}-{}".format(*stay), "strategy": name,
                      "seed": pool_id, "episodes": episodes,
                      **{m: fmean(r[m] for r in rs) for m in METRICS},
                      "nearest_pct": (100 * pool.nearest / max(pool.choices, 1)
@@ -174,6 +177,18 @@ def report(rows, curves, out):
             baseline=CURVE_BASE))
 
 
+def _stay(text):
+    """'45-225' -> (45, 225): the shortest and longest stay, in steps."""
+    try:
+        lo, hi = map(int, text.split("-"))
+    except ValueError:
+        lo = hi = 0
+    if not 0 < lo <= hi:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not shortest-longest, e.g. 45-225")
+    return lo, hi
+
+
 def main(argv=None):
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
     p = argparse.ArgumentParser(description="Train pools of returning drivers.")
@@ -186,6 +201,8 @@ def main(argv=None):
                    help="the larger car park, at its own settings")
     p.add_argument("--rewards", type=lambda s: s.split(","), default=REWARDS)
     p.add_argument("--rate", type=float, default=RATE)
+    p.add_argument("--stay", type=_stay, metavar="LO-HI",
+                   help="shortest and longest stay in steps, e.g. 45-225")
     p.add_argument("--pools", type=int, metavar="N")
     p.add_argument("--episodes", type=int, metavar="N")
     args = p.parse_args(argv)
@@ -207,7 +224,8 @@ def main(argv=None):
     pools = args.pools or (4 if args.quick else POOLS)
     rewards = cli.pick(REWARDS, args.rewards, "rewards")
     rewards = rewards[::-1]             # own impact first in the tables
-    jobs = [(layout, args.rate, i, episodes, rewards)
+    stay = args.stay or (LARGE["park_time"] if args.large else PARK_TIME)
+    jobs = [(layout, args.rate, stay, i, episodes, rewards)
             for layout in layouts for i in range(pools)]
     FastPool().run(0)       # compile once here, not once in every worker
     rows, curves = [], []
