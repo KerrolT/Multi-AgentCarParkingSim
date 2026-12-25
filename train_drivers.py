@@ -13,7 +13,8 @@ averaged, because what varies between pools is how the training went.
 Pools differ only in their reward: selfish, shared or impact (see drivers.py).
 Selfish drivers should end up like nearest_entrance: that shows the learner
 works. It is not meant to be a good queue wait. Impact pools replay the
-simulation for every car, so they train many times slower.
+simulation for every car, so they train several times slower. Pools run on
+FastPool, the compiled twin of DriverPool (needs numba).
 
 A reward "matches the rule" if the whole 95% interval of its queue wait is no
 more than MARGIN% worse than own_type_nearest (fixed before any runs).
@@ -23,9 +24,10 @@ import os
 from statistics import fmean
 
 import cli
-from drivers import REWARDS, DriverPool
+from drivers import REWARDS
 from environment import LAYOUTS
 from experiments import judge
+from fastpool import FastPool
 from metrics import (bootstrap_ci, load_rows, new_run_folder,
                      paired_difference, save_rows)
 from progress import parallel_map
@@ -54,7 +56,8 @@ def _run_pool(job):
     layout, rate, pool_id, episodes, reward = job
     kw = dict(layout=layout, arrival_rate=rate)
     learner = reward != "rules"
-    pool = DriverPool(pool_id + 10_000, reward) if learner else None
+    pool = (FastPool(pool_id + 10_000, reward, layout=layout) if learner
+            else None)
     curves = []
 
     def curve(name, episode, r):
@@ -64,7 +67,7 @@ def _run_pool(job):
 
     for i, seed in enumerate(training_seeds(pool_id, episodes)):
         if learner:
-            result = run_simulation(None, seed, strategy=pool, **kw)
+            result = pool.run(seed, arrival_rate=rate)
             if i % CURVE_EVERY == 0:
                 curve(reward, i, result)
         elif i % CURVE_EVERY == 0:
@@ -75,10 +78,9 @@ def _run_pool(job):
     if learner:
         visitors = pool.visitors
         pool.freeze()
-        visits = [d.visits for d in pool.drivers]
+        visits = pool.visits.tolist()
         pool.choices = pool.nearest = 0
-        results = {reward: [run_simulation(None, s, strategy=pool, **kw)
-                            for s in seeds]}
+        results = {reward: [pool.run(s, arrival_rate=rate) for s in seeds]}
     else:
         results = {name: [run_simulation(STRATEGIES[name], s, **kw)
                           for s in seeds] for name in RULES}
@@ -194,7 +196,8 @@ def main(argv=None):
     jobs = [(layout, args.rate, i, episodes, reward)
             for reward in [*reversed(rewards), "rules"]
             for layout in layouts for i in range(pools)]
-    weights = [{"impact": 15, "rules": 0.3}.get(j[-1], 1) for j in jobs]
+    weights = [{"impact": 4, "rules": 4}.get(j[-1], 1) for j in jobs]
+    FastPool().run(0)       # compile once here, not once in every worker
     rows, curves = [], []
     for r, c in parallel_map(_run_pool, jobs, LABEL, weights):
         rows += r
