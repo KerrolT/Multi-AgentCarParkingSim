@@ -2,6 +2,11 @@
 
     python viewer.py
     python viewer.py --strategy nearest_exit --layout split --seed 3
+    python viewer.py --layout large --speed 50
+    python viewer.py --layout large --strategy drivers_impact
+
+The drivers_ strategies are trained drivers (see trained.py), frozen: they no
+longer explore or learn.
 
 Needs pygame:  pip install pygame
 """
@@ -10,12 +15,18 @@ from collections import deque
 
 import pygame
 
-from environment import LAYOUTS
+from environment import ALL_LAYOUTS, LARGE
 from simulation import Simulation
 from strategies import STRATEGIES
+from trained import NAMES, load_pool
+
+# the trained drivers come straight after the first rule, so S reaches them soon
+first, *others = STRATEGIES
+STRATEGY_NAMES = [first, *NAMES, *others]
 
 # ---------- sizes ----------
-CELL = 52                    # pixels per grid cell
+GRID_W, GRID_H = 828, 460    # space for the car park; cells scale to fit it
+MAX_CELL = 52                # biggest cell, in pixels
 GRID_X, GRID_Y = 20, 96      # where the grid starts
 PANEL_W = 270                # width of the side panel
 HISTORY_LEN = 400            # steps shown in the history graph
@@ -65,8 +76,8 @@ class Viewer:
     def __init__(self, strategy="nearest_entrance", layout="baseline",
                  seed=0, speed=10):
         pygame.init()
-        self.strategy_names = list(STRATEGIES)
-        self.layout_names = list(LAYOUTS)
+        self.strategy_names = STRATEGY_NAMES
+        self.layout_names = list(ALL_LAYOUTS)
         self.strategy_name = strategy
         self.layout_name = layout
         self.seed = seed
@@ -76,13 +87,9 @@ class Viewer:
         self.running = True
         self.history = deque(maxlen=HISTORY_LEN)
 
-        # size the window for the biggest layout, so it never has to resize
-        rows = max(len(g) for g in LAYOUTS.values())
-        cols = max(len(g[0]) for g in LAYOUTS.values())
-        self.grid_w = cols * CELL
-        self.grid_h = rows * CELL
-        self.history_y = GRID_Y + self.grid_h + 34
-        self.panel_x = GRID_X + self.grid_w + 20
+        # one window size for every layout, so it never has to resize
+        self.history_y = GRID_Y + GRID_H + 34
+        self.panel_x = GRID_X + GRID_W + 20
         self.width = self.panel_x + PANEL_W + 20
         self.height = max(self.history_y + HISTORY_H + 20, 620)
 
@@ -98,8 +105,18 @@ class Viewer:
 
     def new_sim(self):
         """Start a fresh simulation with the current settings."""
-        self.sim = Simulation(STRATEGIES[self.strategy_name], self.seed,
-                              self.layout_name)
+        settings = {"layout": self.layout_name}
+        if self.layout_name == LARGE["layout"]:
+            # the same demand, queue limit and stays as its experiments
+            settings = {k: v for k, v in LARGE.items() if k != "steps"}
+        if self.strategy_name in NAMES:
+            settings["strategy"] = load_pool(self.strategy_name, self.layout_name)
+        self.sim = Simulation(STRATEGIES.get(self.strategy_name), self.seed,
+                              **settings)
+        rows, cols = len(self.sim.grid), len(self.sim.grid[0])
+        self.cell = min(MAX_CELL, GRID_W // cols, GRID_H // rows)
+        self.grid_x = GRID_X + (GRID_W - cols * self.cell) // 2
+        self.grid_y = GRID_Y + (GRID_H - rows * self.cell) // 2
         self.history.clear()
         self.accum = 0.0
 
@@ -154,7 +171,8 @@ class Viewer:
     # ---------- drawing helpers ----------
 
     def cell_rect(self, row, col):
-        return pygame.Rect(GRID_X + col * CELL, GRID_Y + row * CELL, CELL, CELL)
+        return pygame.Rect(self.grid_x + col * self.cell,
+                           self.grid_y + row * self.cell, self.cell, self.cell)
 
     def text(self, s, pos, font=None, colour=INK):
         """Draw text with its top-left at pos. Returns its height."""
@@ -241,7 +259,7 @@ class Viewer:
     def draw_history(self):
         sim = self.sim
         x0, y0 = GRID_X, self.history_y
-        w, h = self.grid_w, HISTORY_H
+        w, h = GRID_W, HISTORY_H
         self.text("Last 400 steps:", (x0, y0 - 22), self.font_small, MUTED)
         self.text("bays occupied", (x0 + 105, y0 - 22), self.font_small, OCCUPANCY_LINE)
         self.text("entry queue", (x0 + 200, y0 - 22), self.font_small, QUEUE_LINE)
@@ -326,9 +344,9 @@ class Viewer:
 
 def main():
     parser = argparse.ArgumentParser(description="Watch the car park simulation.")
-    parser.add_argument("--strategy", choices=list(STRATEGIES),
+    parser.add_argument("--strategy", choices=STRATEGY_NAMES,
                         default="nearest_entrance")
-    parser.add_argument("--layout", choices=list(LAYOUTS), default="baseline")
+    parser.add_argument("--layout", choices=list(ALL_LAYOUTS), default="baseline")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--speed", type=int, default=10,
                         help=f"steps per second, one of {SPEEDS}")
